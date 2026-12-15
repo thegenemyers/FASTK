@@ -1,7 +1,7 @@
 /// @file htslib/tbx.h
 /// Tabix API functions.
 /*
-    Copyright (C) 2009, 2012-2015, 2019 Genome Research Ltd.
+    Copyright (C) 2009, 2012-2015, 2019, 2026 Genome Research Ltd.
     Copyright (C) 2010, 2012 Broad Institute.
 
     Author: Heng Li <lh3@sanger.ac.uk>
@@ -38,27 +38,42 @@ extern "C" {
 #define TBX_GENERIC 0
 #define TBX_SAM     1
 #define TBX_VCF     2
+#define TBX_GAF     3
 #define TBX_UCSC    0x10000
 
-typedef struct {
+typedef struct tbx_conf_t {
     int32_t preset;
     int32_t sc, bc, ec; // seq col., beg col. and end col.
     int32_t meta_char, line_skip;
 } tbx_conf_t;
 
-typedef struct {
+typedef struct tbx_t {
     tbx_conf_t conf;
     hts_idx_t *idx;
     void *dict;
 } tbx_t;
 
-extern const tbx_conf_t tbx_conf_gff, tbx_conf_bed, tbx_conf_psltbl, tbx_conf_sam, tbx_conf_vcf;
+HTSLIB_EXPORT
+extern const tbx_conf_t tbx_conf_gff, tbx_conf_bed, tbx_conf_psltbl, tbx_conf_sam, tbx_conf_vcf, tbx_conf_gaf;
 
     #define tbx_itr_destroy(iter) hts_itr_destroy(iter)
     #define tbx_itr_queryi(tbx, tid, beg, end) hts_itr_query((tbx)->idx, (tid), (beg), (end), tbx_readrec)
-    #define tbx_itr_querys(tbx, s) hts_itr_querys((tbx)->idx, (s), (hts_name2id_f)(tbx_name2id), (tbx), hts_itr_query, tbx_readrec)
-    #define tbx_itr_next(htsfp, tbx, itr, r) hts_itr_next(hts_get_bgzfp(htsfp), (itr), (r), (tbx))
+    #define tbx_itr_querys(tbx, s) tbx_itr_querys1((tbx), (s))
+    #define tbx_itr_next(htsfp, tbx, itr, r) tbx_itr_next1((htsfp), (tbx), (itr), (r))
     #define tbx_bgzf_itr_next(bgzfp, tbx, itr, r) hts_itr_next((bgzfp), (itr), (r), (tbx))
+
+    HTSLIB_EXPORT
+    hts_itr_t *tbx_itr_querys1(tbx_t *tbx, const char *region);
+
+    HTSLIB_EXPORT
+    hts_itr_t *tbx_itr_regarray(tbx_t *tbx, char **regarray, unsigned int regcount);
+
+    HTSLIB_EXPORT
+    hts_itr_t *tbx_itr_regions(const tbx_t *tbx, hts_reglist_t *reglist,
+                               unsigned int regcount);
+
+    HTSLIB_EXPORT
+    int tbx_itr_next1(htsFile *htsfp, tbx_t *tbx, hts_itr_t *iter, void *r);
 
     HTSLIB_EXPORT
     int tbx_name2id(tbx_t *tbx, const char *ss);

@@ -1,6 +1,6 @@
 /* The MIT License
 
-   Copyright (c) 2008, 2012-2013, 2017-2019 Genome Research Ltd (GRL).
+   Copyright (c) 2008, 2012-2013, 2017-2019, 2026 Genome Research Ltd (GRL).
 
    Permission is hereby granted, free of charge, to any person obtaining
    a copy of this software and associated documentation files (the
@@ -64,6 +64,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include "hts_alloc.h"
+#include "hts_defs.h"
 
 #ifndef klib_unused
 #if (defined __clang__ && __clang_major__ >= 3) || (defined __GNUC__ && __GNUC__ >= 3)
@@ -81,6 +83,7 @@ extern "C" {
 // problems on Windows.  Don't include htslib/hts_os.h for this as it
 // may not get on with older attempts to fix this in code that includes
 // this file.
+HTSLIB_EXPORT
 extern double hts_drand48(void);
 
 typedef struct {
@@ -88,7 +91,7 @@ typedef struct {
 	int depth;
 } ks_isort_stack_t;
 
-#define KSORT_SWAP(type_t, a, b) { register type_t t=(a); (a)=(b); (b)=t; }
+#define KSORT_SWAP(type_t, a, b) { type_t t=(a); (a)=(b); (b)=t; }
 
 #define KSORT_INIT(name, type_t, __sort_lt)	KSORT_INIT_(_ ## name, , type_t, __sort_lt)
 #define KSORT_INIT_STATIC(name, type_t, __sort_lt)	KSORT_INIT_(_ ## name, static klib_unused, type_t, __sort_lt)
@@ -101,7 +104,8 @@ typedef struct {
 		int curr, shift;												\
 																		\
 		a2[0] = array;													\
-		a2[1] = temp? temp : (type_t*)malloc(sizeof(type_t) * n);		\
+		a2[1] = temp? temp : (type_t*)hts_malloc_p(sizeof(type_t), n);	\
+		if (!a2[1]) return -1;											\
 		for (curr = 0, shift = 0; (1ul<<shift) < n; ++shift) {			\
 			a = a2[curr]; b = a2[1-curr];								\
 			if (shift == 0) {											\
@@ -158,12 +162,14 @@ typedef struct {
 	SCOPE void ks_heapmake##name(size_t lsize, type_t l[])				\
 	{																	\
 		size_t i;														\
-		for (i = (lsize >> 1) - 1; i != (size_t)(-1); --i)				\
-			ks_heapadjust##name(i, lsize, l);							\
+		for (i = (lsize >> 1); i != 0; --i)								\
+			ks_heapadjust##name(i - 1, lsize, l);	   					\
 	}																	\
 	SCOPE void ks_heapsort##name(size_t lsize, type_t l[])				\
 	{																	\
+		/* N.B.: Call ks_heapmake before calling this function */		\
 		size_t i;														\
+		if (lsize < 1) return;											\
 		for (i = lsize - 1; i > 0; --i) {								\
 			type_t tmp;													\
 			tmp = *l; *l = l[i]; l[i] = tmp; ks_heapadjust##name(0, i, l); \
@@ -212,7 +218,9 @@ typedef struct {
 			return 0;														\
 		}																\
 		for (d = 2; 1ul<<d < n; ++d);									\
-		stack = (ks_isort_stack_t*)malloc(sizeof(ks_isort_stack_t) * ((sizeof(size_t)*d)+2)); \
+		stack = (ks_isort_stack_t*)hts_malloc_ps(sizeof(ks_isort_stack_t), \
+			                           hts_prod_sat2(sizeof(size_t), d), 2); \
+		if (!stack) return -1;											\
 		top = stack; s = a; t = a + (n-1); d <<= 1;						\
 		while (1) {														\
 			if (s < t) {												\

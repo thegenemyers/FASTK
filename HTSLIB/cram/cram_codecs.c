@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2012-2019 Genome Research Ltd.
+Copyright (c) 2012-2021,2023, 2025, 2026 Genome Research Ltd.
 Author: James Bonfield <jkb@sanger.ac.uk>
 
 Redistribution and use in source and binary forms, with or without
@@ -42,8 +42,26 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <limits.h>
 #include <stdint.h>
 #include <errno.h>
+#include <stddef.h>
 
-#include "cram/cram.h"
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+#include "../fuzz_settings.h"
+#endif
+
+#include "../htslib/hts_alloc.h"
+#include "../htslib/hts_endian.h"
+
+#if defined(HAVE_EXTERNAL_LIBHTSCODECS)
+#include <htscodecs/varint.h>
+#include <htscodecs/pack.h>
+#include <htscodecs/rle.h>
+#else
+#include "../htscodecs/htscodecs/varint.h"
+#include "../htscodecs/htscodecs/pack.h"
+#include "../htscodecs/htscodecs/rle.h"
+#endif
+
+#include "cram.h"
 
 /*
  * ---------------------------------------------------------------------------
@@ -149,8 +167,8 @@ static void store_bytes_MSB(cram_block *block, char *bytes, int len) {
 #endif
 
 /* Local optimised copy for inlining */
-static inline unsigned int get_bits_MSB(cram_block *block, int nbits) {
-    unsigned int val = 0;
+static inline int64_t get_bits_MSB(cram_block *block, int nbits) {
+    uint64_t val = 0;
     int i;
 
 #if 0
@@ -202,20 +220,20 @@ static inline unsigned int get_bits_MSB(cram_block *block, int nbits) {
     }
 
     switch(nbits) {
-//  case 15: GET_BIT_MSB(block, val);
-//  case 14: GET_BIT_MSB(block, val);
-//  case 13: GET_BIT_MSB(block, val);
-//  case 12: GET_BIT_MSB(block, val);
-//  case 11: GET_BIT_MSB(block, val);
-//  case 10: GET_BIT_MSB(block, val);
-//  case  9: GET_BIT_MSB(block, val);
-    case  8: GET_BIT_MSB(block, val);
-    case  7: GET_BIT_MSB(block, val);
-    case  6: GET_BIT_MSB(block, val);
-    case  5: GET_BIT_MSB(block, val);
-    case  4: GET_BIT_MSB(block, val);
-    case  3: GET_BIT_MSB(block, val);
-    case  2: GET_BIT_MSB(block, val);
+//  case 15: GET_BIT_MSB(block, val); // fall through
+//  case 14: GET_BIT_MSB(block, val); // fall through
+//  case 13: GET_BIT_MSB(block, val); // fall through
+//  case 12: GET_BIT_MSB(block, val); // fall through
+//  case 11: GET_BIT_MSB(block, val); // fall through
+//  case 10: GET_BIT_MSB(block, val); // fall through
+//  case  9: GET_BIT_MSB(block, val); // fall through
+    case  8: GET_BIT_MSB(block, val); // fall through
+    case  7: GET_BIT_MSB(block, val); // fall through
+    case  6: GET_BIT_MSB(block, val); // fall through
+    case  5: GET_BIT_MSB(block, val); // fall through
+    case  4: GET_BIT_MSB(block, val); // fall through
+    case  3: GET_BIT_MSB(block, val); // fall through
+    case  2: GET_BIT_MSB(block, val); // fall through
     case  1: GET_BIT_MSB(block, val);
         break;
 
@@ -239,7 +257,7 @@ static inline unsigned int get_bits_MSB(cram_block *block, int nbits) {
  * characters with exactly the correct frequency distribution we check
  * for it elsewhere.)
  */
-static int store_bits_MSB(cram_block *block, unsigned int val, int nbits) {
+static int store_bits_MSB(cram_block *block, uint64_t val, int nbits) {
     //fprintf(stderr, " store_bits: %02x %d\n", val, nbits);
 
     /*
@@ -248,15 +266,17 @@ static int store_bits_MSB(cram_block *block, unsigned int val, int nbits) {
      */
     unsigned int mask;
 
-    if (block->byte+4 >= block->alloc) {
+    if (block->byte+8 >= block->alloc) {
         if (block->byte) {
             block->alloc *= 2;
-            block->data = realloc(block->data, block->alloc + 4);
+            block->data = hts_realloc_ps(block->data, sizeof(*block->data),
+                                         block->alloc, 8);
             if (!block->data)
                 return -1;
         } else {
             block->alloc = 1024;
-            block->data = realloc(block->data, block->alloc + 4);
+            block->data = hts_realloc_ps(block->data, sizeof(*block->data),
+                                         block->alloc, 8);
             if (!block->data)
                 return -1;
             block->data[0] = 0; // initialise first byte of buffer
@@ -311,10 +331,22 @@ static char *cram_extract_block(cram_block *b, int size) {
 /*
  * ---------------------------------------------------------------------------
  * EXTERNAL
+ *
+ * In CRAM 3.0 and earlier, E_EXTERNAL use the data type to determine the
+ * size of the object being returned.  This type is hard coded in the
+ * spec document (changing from uint32 to uint64 requires a spec change)
+ * and there is no data format introspection so implementations have
+ * to determine which size to use based on version numbers.   It also
+ * doesn't support signed data.
+ *
+ * For simplicity we use the same encode and decode functions for
+ * bytes (CRAM4) and external (CRAM3). Given we already had code to
+ * replace codec + type into a function pointer it makes little
+ * difference how we ended up at that function.  However we disallow
+ * this codec to operate on integer data for CRAM4 onwards.
  */
 int cram_external_decode_int(cram_slice *slice, cram_codec *c,
                              cram_block *in, char *out, int *out_size) {
-    int l;
     char *cp;
     cram_block *b;
 
@@ -325,16 +357,16 @@ int cram_external_decode_int(cram_slice *slice, cram_codec *c,
 
     cp = (char *)b->data + b->idx;
     // E_INT and E_LONG are guaranteed single item queries
-    l = safe_itf8_get(cp, (char *)b->data + b->uncomp_size, (int32_t *)out);
-    b->idx += l;
+    int err = 0;
+    *(int32_t *)out = c->vv->varint_get32(&cp, (char *)b->data + b->uncomp_size, &err);
+    b->idx = cp - (char *)b->data;
     *out_size = 1;
 
-    return l > 0 ? 0 : -1;
+    return err ? -1 : 0;
 }
 
 int cram_external_decode_long(cram_slice *slice, cram_codec *c,
                               cram_block *in, char *out, int *out_size) {
-    int64_t l;
     char *cp;
     cram_block *b;
 
@@ -345,11 +377,12 @@ int cram_external_decode_long(cram_slice *slice, cram_codec *c,
 
     cp = (char *)b->data + b->idx;
     // E_INT and E_LONG are guaranteed single item queries
-    l = safe_ltf8_get(cp, (char *)b->data + b->uncomp_size, (int64_t *)out);
-    b->idx += l;
+    int err = 0;
+    *(int64_t *)out = c->vv->varint_get64(&cp, (char *)b->data + b->uncomp_size, &err);
+    b->idx = cp - (char *)b->data;
     *out_size = 1;
 
-    return l > 0 ? 0 : -1;
+    return err ? -1 : 0;
 }
 
 int cram_external_decode_char(cram_slice *slice, cram_codec *c,
@@ -400,9 +433,32 @@ void cram_external_decode_free(cram_codec *c) {
         free(c);
 }
 
-cram_codec *cram_external_decode_init(char *data, int size,
+
+int cram_external_decode_size(cram_slice *slice, cram_codec *c) {
+    cram_block *b;
+
+    /* Find the external block */
+    b = cram_get_block_by_id(slice, c->u.external.content_id);
+    if (!b)
+        return -1;
+
+    return b->uncomp_size;
+}
+
+cram_block *cram_external_get_block(cram_slice *slice, cram_codec *c) {
+    return cram_get_block_by_id(slice, c->u.external.content_id);
+}
+
+int cram_external_describe(cram_codec *c, kstring_t *ks) {
+    return ksprintf(ks, "EXTERNAL(id=%d)",
+                    c->u.external.content_id) < 0 ? -1 : 0;
+}
+
+cram_codec *cram_external_decode_init(cram_block_compression_hdr *hdr,
+                                      char *data, int size,
+                                      enum cram_encoding codec,
                                       enum cram_external_type option,
-                                      int version) {
+                                      int version, varint_vec *vv) {
     cram_codec *c = NULL;
     char *cp = data;
 
@@ -413,6 +469,9 @@ cram_codec *cram_external_decode_init(char *data, int size,
         return NULL;
 
     c->codec  = E_EXTERNAL;
+    // CRAM 3 and earlier encodes integers as EXTERNAL.  We need
+    // use the option field to indicate the input data format so
+    // we know which serialisation format to use.
     if (option == E_INT)
         c->decode = cram_external_decode_int;
     else if (option == E_LONG)
@@ -421,9 +480,13 @@ cram_codec *cram_external_decode_init(char *data, int size,
         c->decode = cram_external_decode_char;
     else
         c->decode = cram_external_decode_block;
-    c->free   = cram_external_decode_free;
 
-    cp += safe_itf8_get(cp, data + size, &c->u.external.content_id);
+    c->free   = cram_external_decode_free;
+    c->size   = cram_external_decode_size;
+    c->get_block = cram_external_get_block;
+    c->describe = cram_external_describe;
+
+    c->u.external.content_id = vv->varint_get32(&cp, data+size, NULL);
 
     if (cp - data != size)
         goto malformed;
@@ -441,16 +504,25 @@ cram_codec *cram_external_decode_init(char *data, int size,
 int cram_external_encode_int(cram_slice *slice, cram_codec *c,
                              char *in, int in_size) {
     uint32_t *i32 = (uint32_t *)in;
+    return c->vv->varint_put32_blk(c->out, *i32) >= 0 ? 0 : -1;
+}
 
-    return itf8_put_blk(c->out, *i32) >= 0 ? 0 : -1;
+int cram_external_encode_sint(cram_slice *slice, cram_codec *c,
+                             char *in, int in_size) {
+    int32_t *i32 = (int32_t *)in;
+    return c->vv->varint_put32s_blk(c->out, *i32) >= 0 ? 0 : -1;
 }
 
 int cram_external_encode_long(cram_slice *slice, cram_codec *c,
                              char *in, int in_size) {
     uint64_t *i64 = (uint64_t *)in;
+    return c->vv->varint_put64_blk(c->out, *i64) >= 0 ? 0 : -1;
+}
 
-    ltf8_put_blk(c->out, *i64);
-    return 0;
+int cram_external_encode_slong(cram_slice *slice, cram_codec *c,
+                               char *in, int in_size) {
+    int64_t *i64 = (int64_t *)in;
+    return c->vv->varint_put64s_blk(c->out, *i64) >= 0 ? 0 : -1;
 }
 
 int cram_external_encode_char(cram_slice *slice, cram_codec *c,
@@ -470,7 +542,7 @@ void cram_external_encode_free(cram_codec *c) {
 
 int cram_external_encode_store(cram_codec *c, cram_block *b, char *prefix,
                                int version) {
-    char tmp[99], *tp = tmp;
+    char tmp[99], *tp = tmp, *tpend = tmp+99;
     int len = 0, r = 0, n;
 
     if (prefix) {
@@ -479,9 +551,9 @@ int cram_external_encode_store(cram_codec *c, cram_block *b, char *prefix,
         len += l;
     }
 
-    tp  += itf8_put(tp, c->u.e_external.content_id);
-    len += (n = itf8_put_blk(b, c->codec)); r |= n;
-    len += (n = itf8_put_blk(b, tp-tmp));   r |= n;
+    tp += c->vv->varint_put32(tp, tpend, c->u.e_external.content_id);
+    len += (n = c->vv->varint_put32_blk(b, c->codec)); r |= n;
+    len += (n = c->vv->varint_put32_blk(b, tp-tmp));   r |= n;
     BLOCK_APPEND(b, tmp, tp-tmp);
     len += tp-tmp;
 
@@ -493,9 +565,10 @@ int cram_external_encode_store(cram_codec *c, cram_block *b, char *prefix,
 }
 
 cram_codec *cram_external_encode_init(cram_stats *st,
+                                      enum cram_encoding codec,
                                       enum cram_external_type option,
                                       void *dat,
-                                      int version) {
+                                      int version, varint_vec *vv) {
     cram_codec *c;
 
     c = malloc(sizeof(*c));
@@ -503,6 +576,9 @@ cram_codec *cram_external_encode_init(cram_stats *st,
         return NULL;
     c->codec = E_EXTERNAL;
     c->free = cram_external_encode_free;
+    // CRAM 3 and earlier encodes integers as EXTERNAL.  We need
+    // use the option field to indicate the input data format so
+    // we know which serialisation format to use.
     if (option == E_INT)
         c->encode = cram_external_encode_int;
     else if (option == E_LONG)
@@ -512,6 +588,7 @@ cram_codec *cram_external_encode_init(cram_stats *st,
     else
         abort();
     c->store = cram_external_encode_store;
+    c->flush = NULL;
 
     c->u.e_external.content_id = (size_t)dat;
 
@@ -524,10 +601,10 @@ cram_codec *cram_external_encode_init(cram_stats *st,
  */
 int cram_beta_decode_long(cram_slice *slice, cram_codec *c, cram_block *in, char *out, int *out_size) {
     int64_t *out_i = (int64_t *)out;
-    int i, n = *out_size;
+    uint32_t i, n = *out_size;
 
     if (c->u.beta.nbits) {
-        if (cram_not_enough_bits(in, c->u.beta.nbits * n))
+        if (cram_not_enough_bits(in, c->u.beta.nbits * (uint64_t)n))
             return -1;
 
         for (i = 0; i < n; i++)
@@ -542,10 +619,10 @@ int cram_beta_decode_long(cram_slice *slice, cram_codec *c, cram_block *in, char
 
 int cram_beta_decode_int(cram_slice *slice, cram_codec *c, cram_block *in, char *out, int *out_size) {
     int32_t *out_i = (int32_t *)out;
-    int i, n = *out_size;
+    uint32_t i, n = *out_size;
 
     if (c->u.beta.nbits) {
-        if (cram_not_enough_bits(in, c->u.beta.nbits * n))
+        if (cram_not_enough_bits(in, c->u.beta.nbits * (uint64_t)n))
             return -1;
 
         for (i = 0; i < n; i++)
@@ -559,11 +636,11 @@ int cram_beta_decode_int(cram_slice *slice, cram_codec *c, cram_block *in, char 
 }
 
 int cram_beta_decode_char(cram_slice *slice, cram_codec *c, cram_block *in, char *out, int *out_size) {
-    int i, n = *out_size;
+    uint32_t i, n = *out_size;
 
 
     if (c->u.beta.nbits) {
-        if (cram_not_enough_bits(in, c->u.beta.nbits * n))
+        if (cram_not_enough_bits(in, c->u.beta.nbits * (uint64_t)n))
             return -1;
 
         if (out)
@@ -586,9 +663,17 @@ void cram_beta_decode_free(cram_codec *c) {
         free(c);
 }
 
-cram_codec *cram_beta_decode_init(char *data, int size,
+int cram_beta_describe(cram_codec *c, kstring_t *ks) {
+    return ksprintf(ks, "BETA(offset=%d, nbits=%d)",
+                    c->u.beta.offset, c->u.beta.nbits)
+        < 0 ? -1 : 0;
+}
+
+cram_codec *cram_beta_decode_init(cram_block_compression_hdr *hdr,
+                                  char *data, int size,
+                                  enum cram_encoding codec,
                                   enum cram_external_type option,
-                                  int version) {
+                                  int version, varint_vec *vv) {
     cram_codec *c;
     char *cp = data;
 
@@ -608,11 +693,12 @@ cram_codec *cram_beta_decode_init(char *data, int size,
         return NULL;
     }
     c->free   = cram_beta_decode_free;
+    c->describe = cram_beta_describe;
 
     c->u.beta.nbits = -1;
-    cp += safe_itf8_get(cp, data + size, &c->u.beta.offset);
+    c->u.beta.offset = vv->varint_get32(&cp, data + size, NULL);
     if (cp < data + size) // Ensure test below works
-        cp += safe_itf8_get(cp, data + size, &c->u.beta.nbits);
+        c->u.beta.nbits  = vv->varint_get32(&cp, data + size, NULL);
 
     if (cp - data != size
         || c->u.beta.nbits < 0 || c->u.beta.nbits > 8 * sizeof(int)) {
@@ -634,12 +720,13 @@ int cram_beta_encode_store(cram_codec *c, cram_block *b,
         len += l;
     }
 
-    len += (n = itf8_put_blk(b, c->codec)); r |= n;
-    len += (n = itf8_put_blk(b, itf8_size(c->u.e_beta.offset)
-                               + itf8_size(c->u.e_beta.nbits))); // codec length
+    len += (n = c->vv->varint_put32_blk(b, c->codec)); r |= n;
+    // codec length
+    len += (n = c->vv->varint_put32_blk(b, c->vv->varint_size(c->u.e_beta.offset)
+                                         + c->vv->varint_size(c->u.e_beta.nbits)));
     r |= n;
-    len += (n = itf8_put_blk(b, c->u.e_beta.offset)); r |= n;
-    len += (n = itf8_put_blk(b, c->u.e_beta.nbits));  r |= n;
+    len += (n = c->vv->varint_put32_blk(b, c->u.e_beta.offset)); r |= n;
+    len += (n = c->vv->varint_put32_blk(b, c->u.e_beta.nbits));  r |= n;
 
     if (r > 0) return len;
 
@@ -688,11 +775,13 @@ void cram_beta_encode_free(cram_codec *c) {
 }
 
 cram_codec *cram_beta_encode_init(cram_stats *st,
+                                  enum cram_encoding codec,
                                   enum cram_external_type option,
                                   void *dat,
-                                  int version) {
+                                  int version, varint_vec *vv) {
     cram_codec *c;
-    int min_val, max_val, len = 0;
+    hts_pos_t min_val, max_val;
+    int len = 0;
     int64_t range;
 
     c = malloc(sizeof(*c));
@@ -707,10 +796,11 @@ cram_codec *cram_beta_encode_init(cram_stats *st,
     else
         c->encode = cram_beta_encode_char;
     c->store  = cram_beta_encode_store;
+    c->flush = NULL;
 
     if (dat) {
-        min_val = ((int *)dat)[0];
-        max_val = ((int *)dat)[1];
+        min_val = ((hts_pos_t *)dat)[0];
+        max_val = ((hts_pos_t *)dat)[1];
     } else {
         min_val = INT_MAX;
         max_val = INT_MIN;
@@ -738,9 +828,21 @@ cram_codec *cram_beta_encode_init(cram_stats *st,
         }
     }
 
-    assert(max_val >= min_val);
-    c->u.e_beta.offset = -min_val;
+    if (max_val < min_val)
+        goto err;
+
     range = (int64_t) max_val - min_val;
+    switch (option) {
+    case E_INT:
+        if (max_val > UINT_MAX || range > UINT_MAX)
+            goto err;
+        break;
+
+    default:
+        break;
+    }
+
+    c->u.e_beta.offset = -min_val;
     while (range) {
         len++;
         range >>= 1;
@@ -748,6 +850,10 @@ cram_codec *cram_beta_encode_init(cram_stats *st,
     c->u.e_beta.nbits = len;
 
     return c;
+
+ err:
+    free(c);
+    return NULL;
 }
 
 /*
@@ -760,33 +866,32 @@ int cram_subexp_decode(cram_slice *slice, cram_codec *c, cram_block *in, char *o
     int k = c->u.subexp.k;
 
     for (count = 0, n = *out_size; count < n; count++) {
-        int i = 0, tail;
+        int u = 0, tail;
         int val;
 
-        /* Get number of 1s */
-        //while (get_bit_MSB(in) == 1) i++;
-        i = get_one_bits_MSB(in);
-        if (i < 0 || cram_not_enough_bits(in, i > 0 ? i + k - 1 : k))
+        /* Get number of 1s: u */
+        u = get_one_bits_MSB(in);
+        if (u < 0 || cram_not_enough_bits(in, u > 0 ? u + k - 1 : k))
             return -1;
         /*
          * Val is
-         * i > 0:  2^(k+i-1) + k+i-1 bits
-         * i = 0:  k bits
+         * u > 0:  2^(k+u-1) + k+u-1 bits
+         * u = 0:  k bits
          */
-        if (i) {
-            tail = i + k-1;
+        if (u) {
+            if (u > 31-k)
+                return -1;
+            tail = u + k-1;
             val = 0;
             while (tail) {
-                //val = val<<1; val |= get_bit_MSB(in);
                 GET_BIT_MSB(in, val);
                 tail--;
             }
-            val += 1 << (i + k-1);
+            val += 1 << (u + k-1);
         } else {
             tail = k;
             val = 0;
             while (tail) {
-                //val = val<<1; val |= get_bit_MSB(in);
                 GET_BIT_MSB(in, val);
                 tail--;
             }
@@ -803,9 +908,18 @@ void cram_subexp_decode_free(cram_codec *c) {
         free(c);
 }
 
-cram_codec *cram_subexp_decode_init(char *data, int size,
+int cram_subexp_describe(cram_codec *c, kstring_t *ks) {
+    return ksprintf(ks, "SUBEXP(offset=%d,k=%d)",
+                    c->u.subexp.offset,
+                    c->u.subexp.k)
+        < 0 ? -1 : 0;
+}
+
+cram_codec *cram_subexp_decode_init(cram_block_compression_hdr *hdr,
+                                    char *data, int size,
+                                    enum cram_encoding codec,
                                     enum cram_external_type option,
-                                    int version) {
+                                    int version, varint_vec *vv) {
     cram_codec *c;
     char *cp = data;
 
@@ -820,12 +934,13 @@ cram_codec *cram_subexp_decode_init(char *data, int size,
     c->codec  = E_SUBEXP;
     c->decode = cram_subexp_decode;
     c->free   = cram_subexp_decode_free;
+    c->describe = cram_subexp_describe;
     c->u.subexp.k = -1;
 
-    cp += safe_itf8_get(cp, data + size, &c->u.subexp.offset);
-    cp += safe_itf8_get(cp, data + size, &c->u.subexp.k);
+    c->u.subexp.offset = vv->varint_get32(&cp, data + size, NULL);
+    c->u.subexp.k      = vv->varint_get32(&cp, data + size, NULL);
 
-    if (cp - data != size || c->u.subexp.k < 0) {
+    if (cp - data != size || c->u.subexp.k < 0 || c->u.subexp.k > 31) {
         hts_log_error("Malformed subexp header stream");
         free(c);
         return NULL;
@@ -867,9 +982,16 @@ void cram_gamma_decode_free(cram_codec *c) {
         free(c);
 }
 
-cram_codec *cram_gamma_decode_init(char *data, int size,
+int cram_gamma_describe(cram_codec *c, kstring_t *ks) {
+    return ksprintf(ks, "GAMMA(offset=%d)", c->u.subexp.offset)
+        < 0 ? -1 : 0;
+}
+
+cram_codec *cram_gamma_decode_init(cram_block_compression_hdr *hdr,
+                                   char *data, int size,
+                                   enum cram_encoding codec,
                                    enum cram_external_type option,
-                                   int version) {
+                                   int version, varint_vec *vv) {
     cram_codec *c = NULL;
     char *cp = data;
 
@@ -887,8 +1009,9 @@ cram_codec *cram_gamma_decode_init(char *data, int size,
     c->codec  = E_GAMMA;
     c->decode = cram_gamma_decode;
     c->free   = cram_gamma_decode_free;
+    c->describe = cram_gamma_describe;
 
-    cp += safe_itf8_get(cp, data + size, &c->u.gamma.offset);
+    c->u.gamma.offset = vv->varint_get32(&cp, data+size, NULL);
 
     if (cp - data != size)
         goto malformed;
@@ -1079,12 +1202,30 @@ int cram_huffman_decode_long(cram_slice *slice, cram_codec *c,
     return 0;
 }
 
+int cram_huffman_describe(cram_codec *c, kstring_t *ks) {
+    int r = 0, n;
+    r |= ksprintf(ks, "HUFFMAN(codes={") < 0;
+    for (n = 0; n < c->u.huffman.ncodes; n++) {
+        r |= ksprintf(ks, "%s%"PRId64, n?",":"",
+                      c->u.huffman.codes[n].symbol);
+    }
+    r |= ksprintf(ks, "},lengths={") < 0;
+    for (n = 0; n < c->u.huffman.ncodes; n++) {
+        r |= ksprintf(ks, "%s%d", n?",":"",
+                      c->u.huffman.codes[n].len);
+    }
+    r |= ksprintf(ks, "})") < 0;
+    return r;
+}
+
 /*
  * Initialises a huffman decoder from an encoding data stream.
  */
-cram_codec *cram_huffman_decode_init(char *data, int size,
+cram_codec *cram_huffman_decode_init(cram_block_compression_hdr *hdr,
+                                     char *data, int size,
+                                     enum cram_encoding codec,
                                      enum cram_external_type option,
-                                     int version) {
+                                     int version, varint_vec *vv) {
     int32_t ncodes = 0, i, j;
     char *cp = data, *data_end = &data[size];
     cram_codec *h;
@@ -1092,20 +1233,20 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
     int32_t val, last_len, max_len = 0;
     uint32_t max_val; // needs one more bit than val
     const int max_code_bits = sizeof(val) * 8 - 1;
-    int l;
+    int err = 0;
 
     if (option == E_BYTE_ARRAY_BLOCK) {
         hts_log_error("BYTE_ARRAYs not supported by this codec");
         return NULL;
     }
 
-    cp += safe_itf8_get(cp, data_end, &ncodes);
+    ncodes = vv->varint_get32(&cp, data_end, &err);
     if (ncodes < 0) {
         hts_log_error("Invalid number of symbols in huffman stream");
         return NULL;
     }
-    if (ncodes >= SIZE_MAX / sizeof(*codes)) {
-        errno = ENOMEM;
+    if (ncodes >= 1000000) {
+        errno = ERANGE;
         return NULL;
     }
 
@@ -1117,6 +1258,7 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
     h->free   = cram_huffman_decode_free;
 
     h->u.huffman.ncodes = ncodes;
+    h->u.huffman.option = option;
     if (ncodes) {
         codes = h->u.huffman.codes = malloc(ncodes * sizeof(*codes));
         if (!codes) {
@@ -1129,21 +1271,19 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
 
     /* Read symbols and bit-lengths */
     if (option == E_LONG) {
-        for (i = 0, l = 1; i < ncodes && l > 0; i++, cp += l) {
-            l = safe_ltf8_get(cp, data_end, &codes[i].symbol);
-        }
+        for (i = 0; i < ncodes; i++)
+            codes[i].symbol = vv->varint_get64(&cp, data_end, &err);
+    } else if (option == E_INT || option == E_BYTE) {
+        for (i = 0; i < ncodes; i++)
+            codes[i].symbol = vv->varint_get32(&cp, data_end, &err);
     } else {
-        for (i = 0, l = 1; i < ncodes && l > 0; i++, cp += l) {
-            int32_t i32;
-            l = safe_itf8_get(cp, data_end, &i32);
-            codes[i].symbol = i32;
-        }
+        goto malformed;
     }
 
-    if (l < 1)
+    if (err)
         goto malformed;
 
-    cp += safe_itf8_get(cp, data_end, &i);
+    i = vv->varint_get32(&cp, data_end, &err);
     if (i != ncodes)
         goto malformed;
 
@@ -1154,9 +1294,9 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
         return h;
     }
 
-    for (i = 0, l = 1; i < ncodes; i++, cp += l) {
-        l = safe_itf8_get(cp, data_end, &codes[i].len);
-        if (l < 1)
+    for (i = 0; i < ncodes; i++) {
+        codes[i].len = vv->varint_get32(&cp, data_end, &err);
+        if (err)
             break;
         if (codes[i].len < 0) {
             hts_log_error("Huffman code length (%d) is negative", codes[i].len);
@@ -1165,16 +1305,14 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
         if (max_len < codes[i].len)
             max_len = codes[i].len;
     }
-    if (l < 1 || cp - data != size || max_len >= ncodes)
+    if (err || cp - data != size || max_len >= ncodes)
         goto malformed;
 
     /* 31 is max. bits available in val */
     if (max_len > max_code_bits) {
         hts_log_error("Huffman code length (%d) is greater "
                       "than maximum supported (%d)", max_len, max_code_bits);
-        free(h);
-        free(codes);
-        return NULL;
+        goto malformed;
     }
 
     /* Sort by bit length and then by symbol value */
@@ -1234,7 +1372,7 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
             h->decode = cram_huffman_decode_long0;
         else
             h->decode = cram_huffman_decode_long;
-    } else if (option == E_INT) {
+    } else if (option == E_INT || option == E_BYTE) {
         if (h->u.huffman.codes[0].len == 0)
             h->decode = cram_huffman_decode_int0;
         else
@@ -1242,6 +1380,7 @@ cram_codec *cram_huffman_decode_init(char *data, int size,
     } else {
         return NULL;
     }
+    h->describe = cram_huffman_describe;
 
     return (cram_codec *)h;
 
@@ -1388,8 +1527,8 @@ int cram_huffman_encode_store(cram_codec *c, cram_block *b, char *prefix,
      *
      * Therefore 6*ncodes + 5 + 5 + 1 + 5 is max memory
      */
-    char *tmp = malloc(6*c->u.e_huffman.nvals+16);
-    char *tp = tmp;
+    char *tmp = hts_malloc_pse(6, c->u.e_huffman.nvals, 0, 16);
+    char *tp = tmp, *tpend = tmp+6*c->u.e_huffman.nvals+16;
 
     if (!tmp)
         return -1;
@@ -1400,24 +1539,25 @@ int cram_huffman_encode_store(cram_codec *c, cram_block *b, char *prefix,
         len += l;
     }
 
-    tp += itf8_put(tp, c->u.e_huffman.nvals);
+    tp += c->vv->varint_put32(tp, tpend, c->u.e_huffman.nvals);
     if (c->u.e_huffman.option == E_LONG) {
         for (i = 0; i < c->u.e_huffman.nvals; i++) {
-            tp += ltf8_put(tp, codes[i].symbol);
+            tp += c->vv->varint_put64(tp, tpend, codes[i].symbol);
+        }
+    } else if (c->u.e_huffman.option == E_INT || c->u.e_huffman.option == E_BYTE) {
+        for (i = 0; i < c->u.e_huffman.nvals; i++) {
+            tp += c->vv->varint_put32(tp, tpend, codes[i].symbol);
         }
     } else {
-        for (i = 0; i < c->u.e_huffman.nvals; i++) {
-            tp += itf8_put(tp, codes[i].symbol);
-        }
+        return -1;
     }
 
-    tp += itf8_put(tp, c->u.e_huffman.nvals);
-    for (i = 0; i < c->u.e_huffman.nvals; i++) {
-        tp += itf8_put(tp, codes[i].len);
-    }
+    tp += c->vv->varint_put32(tp, tpend, c->u.e_huffman.nvals);
+    for (i = 0; i < c->u.e_huffman.nvals; i++)
+        tp += c->vv->varint_put32(tp, tpend, codes[i].len);
 
-    len += (n = itf8_put_blk(b, c->codec)); r |= n;
-    len += (n = itf8_put_blk(b, tp-tmp));   r |= n;
+    len += (n = c->vv->varint_put32_blk(b, c->codec)); r |= n;
+    len += (n = c->vv->varint_put32_blk(b, tp-tmp));   r |= n;
     BLOCK_APPEND(b, tmp, tp-tmp);
     len += tp-tmp;
 
@@ -1431,12 +1571,14 @@ int cram_huffman_encode_store(cram_codec *c, cram_block *b, char *prefix,
 }
 
 cram_codec *cram_huffman_encode_init(cram_stats *st,
+                                     enum cram_encoding codec,
                                      enum cram_external_type option,
                                      void *dat,
-                                     int version) {
-    int *vals = NULL, *freqs = NULL, vals_alloc = 0, *lens = NULL, code, len;
+                                     int version, varint_vec *vv) {
+    int *vals = NULL, *freqs = NULL, *lens = NULL, code, len;
     int *new_vals, *new_freqs;
-    int nvals, i, max_val = 0, min_val = INT_MAX, k;
+    int i, max_val = 0, min_val = INT_MAX, k;
+    size_t nvals, vals_alloc = 0;
     cram_codec *c;
     cram_huffman_code *codes;
 
@@ -1451,10 +1593,10 @@ cram_codec *cram_huffman_encode_init(cram_stats *st,
             continue;
         if (nvals >= vals_alloc) {
             vals_alloc = vals_alloc ? vals_alloc*2 : 1024;
-            new_vals  = realloc(vals,  vals_alloc * sizeof(int));
+            new_vals  = hts_realloc_p(vals, sizeof(*vals), vals_alloc);
             if (!new_vals) goto nomem;
             vals = new_vals;
-            new_freqs = realloc(freqs, vals_alloc * sizeof(int));
+            new_freqs = hts_realloc_p(freqs, sizeof(*freqs), vals_alloc);
             if (!new_freqs) goto nomem;
             freqs = new_freqs;
         }
@@ -1473,10 +1615,10 @@ cram_codec *cram_huffman_encode_init(cram_stats *st,
                 continue;
             if (nvals >= vals_alloc) {
                 vals_alloc = vals_alloc ? vals_alloc*2 : 1024;
-                new_vals  = realloc(vals,  vals_alloc * sizeof(int));
+                new_vals  = hts_realloc_p(vals, sizeof(*vals), vals_alloc);
                 if (!new_vals) goto nomem;
                 vals = new_vals;
-                new_freqs = realloc(freqs, vals_alloc * sizeof(int));
+                new_freqs = hts_realloc_p(freqs, sizeof(*freqs), vals_alloc);
                 if (!new_freqs) goto nomem;
                 freqs = new_freqs;
             }
@@ -1491,10 +1633,10 @@ cram_codec *cram_huffman_encode_init(cram_stats *st,
 
     assert(nvals > 0);
 
-    new_freqs = realloc(freqs, 2*nvals*sizeof(*freqs));
+    new_freqs = hts_realloc_p(freqs, 2 * sizeof(*freqs), nvals);
     if (!new_freqs) goto nomem;
     freqs = new_freqs;
-    lens = calloc(2*nvals, sizeof(*lens));
+    lens = calloc(nvals, 2 * sizeof(*lens));
     if (!lens) goto nomem;
 
     /* Inefficient, use pointers to form chain so we can insert and maintain
@@ -1535,7 +1677,7 @@ cram_codec *cram_huffman_encode_init(cram_stats *st,
 
 
     /* Sort, need in a struct */
-    if (!(codes = malloc(nvals * sizeof(*codes))))
+    if (!(codes = hts_malloc_p(sizeof(*codes), nvals)))
         goto nomem;
     for (i = 0; i < nvals; i++) {
         codes[i].symbol = vals[i];
@@ -1602,8 +1744,11 @@ cram_codec *cram_huffman_encode_init(cram_stats *st,
             c->encode = cram_huffman_encode_long0;
         else
             c->encode = cram_huffman_encode_long;
+    } else {
+        return NULL;
     }
     c->store = cram_huffman_encode_store;
+    c->flush = NULL;
 
     return c;
 
@@ -1627,14 +1772,19 @@ int cram_byte_array_len_decode(cram_slice *slice, cram_codec *c,
     int32_t len = 0, one = 1;
     int r;
 
-    r = c->u.byte_array_len.len_codec->decode(slice, c->u.byte_array_len.len_codec,
-                                              in, (char *)&len, &one);
-    //printf("ByteArray Len=%d\n", len);
+    cram_codec *len_codec = c->u.byte_array_len.len_codec;
+    cram_codec *val_codec = c->u.byte_array_len.val_codec;
 
-    if (!r && c->u.byte_array_len.val_codec && len >= 0) {
-        r = c->u.byte_array_len.val_codec->decode(slice,
-                                                  c->u.byte_array_len.val_codec,
-                                                  in, out, &len);
+    r = len_codec->decode(slice, len_codec, in, (char *)&len, &one);
+    if (len < 0 || (len > *out_size &&
+                    !(val_codec->codec == E_EXTERNAL &&
+                      val_codec->u.external.type == E_BYTE_ARRAY_BLOCK))) {
+        fprintf(stderr, "Error: overflow in cram_byte_array_len_decode.\n");
+        return -1;
+    }
+
+    if (!r && val_codec) {
+        r = val_codec->decode(slice, val_codec, in, out, &len);
     } else {
         return -1;
     }
@@ -1656,14 +1806,30 @@ void cram_byte_array_len_decode_free(cram_codec *c) {
     free(c);
 }
 
-cram_codec *cram_byte_array_len_decode_init(char *data, int size,
+int cram_byte_array_len_describe(cram_codec *c, kstring_t *ks) {
+    int r = 0;
+    r |= ksprintf(ks, "BYTE_ARRAY_LEN(len_codec={") < 0;
+    cram_byte_array_len_decoder *l = &c->u.byte_array_len;
+    r |=  l->len_codec->describe
+        ? l->len_codec->describe(l->len_codec, ks)
+        : (ksprintf(ks, "?")<0);
+    r |= ksprintf(ks, "},val_codec={") < 0;
+    r |=  l->val_codec->describe
+        ? l->val_codec->describe(l->val_codec, ks)
+        : (ksprintf(ks, "?")<0);
+    r |= ksprintf(ks, "}") < 0;
+
+    return r;
+}
+
+cram_codec *cram_byte_array_len_decode_init(cram_block_compression_hdr *hdr,
+                                            char *data, int size,
+                                            enum cram_encoding codec,
                                             enum cram_external_type option,
-                                            int version) {
+                                            int version, varint_vec *vv) {
     cram_codec *c;
     char *cp   = data;
     char *endp = data + size;
-    int32_t encoding = 0;
-    int32_t sub_size = -1;
 
     if (!(c = malloc(sizeof(*c))))
         return NULL;
@@ -1671,26 +1837,26 @@ cram_codec *cram_byte_array_len_decode_init(char *data, int size,
     c->codec  = E_BYTE_ARRAY_LEN;
     c->decode = cram_byte_array_len_decode;
     c->free   = cram_byte_array_len_decode_free;
+    c->describe = cram_byte_array_len_describe;
     c->u.byte_array_len.len_codec = NULL;
     c->u.byte_array_len.val_codec = NULL;
 
-    cp += safe_itf8_get(cp, endp, &encoding);
-    cp += safe_itf8_get(cp, endp, &sub_size);
+    int encoding = vv->varint_get32(&cp, endp, NULL);
+    int sub_size = vv->varint_get32(&cp, endp, NULL);
     if (sub_size < 0 || endp - cp < sub_size)
         goto malformed;
-    c->u.byte_array_len.len_codec = cram_decoder_init(encoding, cp, sub_size,
-                                                      E_INT, version);
+    c->u.byte_array_len.len_codec = cram_decoder_init(hdr, encoding, cp, sub_size,
+                                                      E_INT, version, vv);
     if (c->u.byte_array_len.len_codec == NULL)
         goto no_codec;
     cp += sub_size;
 
-    sub_size = -1;
-    cp += safe_itf8_get(cp, endp, &encoding);
-    cp += safe_itf8_get(cp, endp, &sub_size);
+    encoding = vv->varint_get32(&cp, endp, NULL);
+    sub_size = vv->varint_get32(&cp, endp, NULL);
     if (sub_size < 0 || endp - cp < sub_size)
         goto malformed;
-    c->u.byte_array_len.val_codec = cram_decoder_init(encoding, cp, sub_size,
-                                                      option, version);
+    c->u.byte_array_len.val_codec = cram_decoder_init(hdr, encoding, cp, sub_size,
+                                                      option, version, vv);
     if (c->u.byte_array_len.val_codec == NULL)
         goto no_codec;
     cp += sub_size;
@@ -1758,16 +1924,18 @@ int cram_byte_array_len_encode_store(cram_codec *c, cram_block *b,
     len3 = tc->store(tc, b_val, NULL, version);
     if (len3 < 0) goto block_err;
 
-    len += (n = itf8_put_blk(b, c->codec));  r |= n;
-    len += (n = itf8_put_blk(b, len2+len3)); r |= n;
+    len += (n = c->vv->varint_put32_blk(b, c->codec));  r |= n;
+    len += (n = c->vv->varint_put32_blk(b, len2+len3)); r |= n;
     BLOCK_APPEND(b, BLOCK_DATA(b_len), BLOCK_SIZE(b_len));
     BLOCK_APPEND(b, BLOCK_DATA(b_val), BLOCK_SIZE(b_val));
+
+    if (r <= 0)
+        goto block_err;
 
     cram_free_block(b_len);
     cram_free_block(b_val);
 
-    if (r > 0)
-        return len + len2 + len3;
+    return len + len2 + len3;
 
  block_err:
     if (b_len) cram_free_block(b_len);
@@ -1776,9 +1944,10 @@ int cram_byte_array_len_encode_store(cram_codec *c, cram_block *b,
 }
 
 cram_codec *cram_byte_array_len_encode_init(cram_stats *st,
+                                            enum cram_encoding codec,
                                             enum cram_external_type option,
                                             void *dat,
-                                            int version) {
+                                            int version, varint_vec *vv) {
     cram_codec *c;
     cram_byte_array_len_encoder *e = (cram_byte_array_len_encoder *)dat;
 
@@ -1789,15 +1958,16 @@ cram_codec *cram_byte_array_len_encode_init(cram_stats *st,
     c->free = cram_byte_array_len_encode_free;
     c->encode = cram_byte_array_len_encode;
     c->store = cram_byte_array_len_encode_store;
+    c->flush = NULL;
 
     c->u.e_byte_array_len.len_codec = cram_encoder_init(e->len_encoding,
                                                         st, E_INT,
                                                         e->len_dat,
-                                                        version);
+                                                        version, vv);
     c->u.e_byte_array_len.val_codec = cram_encoder_init(e->val_encoding,
                                                         NULL, E_BYTE_ARRAY,
                                                         e->val_dat,
-                                                        version);
+                                                        version, vv);
 
     if (!c->u.e_byte_array_len.len_codec ||
         !c->u.e_byte_array_len.val_codec) {
@@ -1815,7 +1985,7 @@ cram_codec *cram_byte_array_len_encode_init(cram_stats *st,
 static int cram_byte_array_stop_decode_char(cram_slice *slice, cram_codec *c,
                                             cram_block *in, char *out,
                                             int *out_size) {
-    char *cp, ch;
+    uint8_t *cp;
     cram_block *b = NULL;
 
     b = cram_get_block_by_id(slice, c->u.byte_array_stop.content_id);
@@ -1825,25 +1995,29 @@ static int cram_byte_array_stop_decode_char(cram_slice *slice, cram_codec *c,
     if (b->idx >= b->uncomp_size)
         return -1;
 
-    cp = (char *)b->data + b->idx;
+    ssize_t term = b->uncomp_size - b->idx;
+    cp = b->data + b->idx;
     if (out) {
-        while ((ch = *cp) != (char)c->u.byte_array_stop.stop) {
-            if (cp - (char *)b->data >= b->uncomp_size)
-                return -1;
-            *out++ = ch;
-            cp++;
+       // memccpy equivalent but without copying the terminating byte
+        if (term > *out_size)
+            term = *out_size;
+        while (--term >= 0 && *cp != c->u.byte_array_stop.stop) {
+            *out++ = *cp++;
         }
+
     } else {
         // Consume input, but produce no output
-        while ((ch = *cp) != (char)c->u.byte_array_stop.stop) {
-            if (cp - (char *)b->data >= b->uncomp_size)
-                return -1;
+        while (--term >= 0 && *cp != c->u.byte_array_stop.stop) {
             cp++;
         }
     }
 
-    *out_size = cp - (char *)(b->data + b->idx);
-    b->idx = cp - (char *)b->data + 1;
+    // Attempted overrun on input or output
+    if (cp >= b->data + b->uncomp_size || *cp != c->u.byte_array_stop.stop)
+        return -1;
+
+    *out_size = cp - (b->data + b->idx);
+    b->idx = cp - b->data + 1;
 
     return 0;
 }
@@ -1853,8 +2027,8 @@ int cram_byte_array_stop_decode_block(cram_slice *slice, cram_codec *c,
                                       int *out_size) {
     cram_block *b;
     cram_block *out = (cram_block *)out_;
-    char *cp, *out_cp, *cp_end;
-    char stop;
+    unsigned char *cp, *cp_end;
+    unsigned char stop;
 
     b = cram_get_block_by_id(slice, c->u.byte_array_stop.content_id);
     if (!b)
@@ -1862,25 +2036,28 @@ int cram_byte_array_stop_decode_block(cram_slice *slice, cram_codec *c,
 
     if (b->idx >= b->uncomp_size)
         return -1;
-    cp = (char *)b->data + b->idx;
-    cp_end = (char *)b->data + b->uncomp_size;
-    out_cp = (char *)BLOCK_END(out);
+    cp = b->data + b->idx;
+    cp_end = b->data + b->uncomp_size;
 
-    stop = c->u.byte_array_stop.stop;
+    // STOP byte is hard-coded as zero by our name tokeniser decoder
+    // implementation, so we may ignore what was requested.
+    stop = b->orig_method == TOK3 ? 0 : c->u.byte_array_stop.stop;
+
     if (cp_end - cp < out->alloc - out->byte) {
+        unsigned char *out_cp = BLOCK_END(out);
         while (cp != cp_end && *cp != stop)
             *out_cp++ = *cp++;
-        BLOCK_SIZE(out) = out_cp - (char *)BLOCK_DATA(out);
+        BLOCK_SIZE(out) = out_cp - BLOCK_DATA(out);
     } else {
-        char *cp_start;
+        unsigned char *cp_start;
         for (cp_start = cp; cp != cp_end && *cp != stop; cp++)
             ;
         BLOCK_APPEND(out, cp_start, cp - cp_start);
         BLOCK_GROW(out, cp - cp_start);
     }
 
-    *out_size = cp - (char *)(b->data + b->idx);
-    b->idx = cp - (char *)b->data + 1;
+    *out_size = cp - (b->data + b->idx);
+    b->idx = cp - b->data + 1;
 
     return 0;
 
@@ -1894,11 +2071,21 @@ void cram_byte_array_stop_decode_free(cram_codec *c) {
     free(c);
 }
 
-cram_codec *cram_byte_array_stop_decode_init(char *data, int size,
+int cram_byte_array_stop_describe(cram_codec *c, kstring_t *ks) {
+    return ksprintf(ks, "BYTE_ARRAY_STOP(stop=%d,id=%d)",
+                    c->u.byte_array_stop.stop,
+                    c->u.byte_array_stop.content_id)
+        < 0 ? -1 : 0;
+}
+
+cram_codec *cram_byte_array_stop_decode_init(cram_block_compression_hdr *hdr,
+                                             char *data, int size,
+                                             enum cram_encoding codec,
                                              enum cram_external_type option,
-                                             int version) {
+                                             int version, varint_vec *vv) {
     cram_codec *c = NULL;
     unsigned char *cp = (unsigned char *)data;
+    int err = 0;
 
     if (size < (CRAM_MAJOR_VERS(version) == 1 ? 5 : 2))
         goto malformed;
@@ -1920,6 +2107,7 @@ cram_codec *cram_byte_array_stop_decode_init(char *data, int size,
         return NULL;
     }
     c->free   = cram_byte_array_stop_decode_free;
+    c->describe = cram_byte_array_stop_describe;
 
     c->u.byte_array_stop.stop = *cp++;
     if (CRAM_MAJOR_VERS(version) == 1) {
@@ -1927,11 +2115,10 @@ cram_codec *cram_byte_array_stop_decode_init(char *data, int size,
             + ((unsigned int) cp[3]<<24);
         cp += 4;
     } else {
-        cp += safe_itf8_get((char *) cp, data + size,
-                            &c->u.byte_array_stop.content_id);
+        c->u.byte_array_stop.content_id = vv->varint_get32((char **)&cp, data+size, &err);
     }
 
-    if ((char *)cp - data != size)
+    if ((char *)cp - data != size || err)
         goto malformed;
 
     return c;
@@ -1969,19 +2156,20 @@ int cram_byte_array_stop_encode_store(cram_codec *c, cram_block *b,
         len += l;
     }
 
-    cp += itf8_put(cp, c->codec);
+    cp += c->vv->varint_put32(cp, buf+20, c->codec);
 
     if (CRAM_MAJOR_VERS(version) == 1) {
-        cp += itf8_put(cp, 5);
+        cp += c->vv->varint_put32(cp, buf+20, 5);
         *cp++ = c->u.e_byte_array_stop.stop;
         *cp++ = (c->u.e_byte_array_stop.content_id >>  0) & 0xff;
         *cp++ = (c->u.e_byte_array_stop.content_id >>  8) & 0xff;
         *cp++ = (c->u.e_byte_array_stop.content_id >> 16) & 0xff;
         *cp++ = (c->u.e_byte_array_stop.content_id >> 24) & 0xff;
     } else {
-        cp += itf8_put(cp, 1 + itf8_size(c->u.e_byte_array_stop.content_id));
+        cp += c->vv->varint_put32(cp, buf+20, 1 +
+                                  c->vv->varint_size(c->u.e_byte_array_stop.content_id));
         *cp++ = c->u.e_byte_array_stop.stop;
-        cp += itf8_put(cp, c->u.e_byte_array_stop.content_id);
+        cp += c->vv->varint_put32(cp, buf+20, c->u.e_byte_array_stop.content_id);
     }
 
     BLOCK_APPEND(b, buf, cp-buf);
@@ -1994,9 +2182,10 @@ int cram_byte_array_stop_encode_store(cram_codec *c, cram_block *b,
 }
 
 cram_codec *cram_byte_array_stop_encode_init(cram_stats *st,
+                                             enum cram_encoding codec,
                                              enum cram_external_type option,
                                              void *dat,
-                                             int version) {
+                                             int version, varint_vec *vv) {
     cram_codec *c;
 
     c = malloc(sizeof(*c));
@@ -2006,6 +2195,7 @@ cram_codec *cram_byte_array_stop_encode_init(cram_stats *st,
     c->free = cram_byte_array_stop_encode_free;
     c->encode = cram_byte_array_stop_encode;
     c->store = cram_byte_array_stop_encode_store;
+    c->flush = NULL;
 
     c->u.e_byte_array_stop.stop = ((int *)dat)[0];
     c->u.e_byte_array_stop.content_id = ((int *)dat)[1];
@@ -2029,67 +2219,85 @@ const char *cram_encoding2str(enum cram_encoding t) {
     case E_SUBEXP:          return "SUBEXP";
     case E_GOLOMB_RICE:     return "GOLOMB_RICE";
     case E_GAMMA:           return "GAMMA";
+
     case E_NUM_CODECS:
     default:                return "?";
     }
 }
 
-static cram_codec *(*decode_init[])(char *data,
-                                    int size,
-                                    enum cram_external_type option,
-                                    int version) = {
-    NULL,
+static cram_codec *(*decode_init[E_NUM_CODECS])(cram_block_compression_hdr *hdr,
+                                                char *data,
+                                                int size,
+                                                enum cram_encoding codec,
+                                                enum cram_external_type option,
+                                                int version, varint_vec *vv) = {
+    // CRAM 3.0 valid codecs
+    NULL, // null codec
     cram_external_decode_init,
-    NULL,
+    NULL, // golomb
     cram_huffman_decode_init,
     cram_byte_array_len_decode_init,
     cram_byte_array_stop_decode_init,
     cram_beta_decode_init,
     cram_subexp_decode_init,
-    NULL,
+    NULL, // golomb rice
     cram_gamma_decode_init,
 };
 
-cram_codec *cram_decoder_init(enum cram_encoding codec,
+cram_codec *cram_decoder_init(cram_block_compression_hdr *hdr,
+                              enum cram_encoding codec,
                               char *data, int size,
                               enum cram_external_type option,
-                              int version) {
+                              int version, varint_vec *vv) {
     if (codec >= E_NULL && codec < E_NUM_CODECS && decode_init[codec]) {
-        return decode_init[codec](data, size, option, version);
+        cram_codec *r = decode_init[codec](hdr, data, size, codec,
+                                           option, version, vv);
+        if (r) {
+            r->vv = vv;
+            r->codec_id = hdr->ncodecs++;
+        }
+        return r;
     } else {
         hts_log_error("Unimplemented codec of type %s", cram_encoding2str(codec));
         return NULL;
     }
 }
 
-static cram_codec *(*encode_init[])(cram_stats *stx,
-                                    enum cram_external_type option,
-                                    void *opt,
-                                    int version) = {
-    NULL,
-    cram_external_encode_init,
-    NULL,
+static cram_codec *(*encode_init[E_NUM_CODECS])(cram_stats *stx,
+                                                enum cram_encoding codec,
+                                                enum cram_external_type option,
+                                                void *opt,
+                                                int version, varint_vec *vv) = {
+    // CRAM 3.0 valid codecs
+    NULL, // null codec
+    cram_external_encode_init, // int/bytes in cram 3, byte only in cram 4
+    NULL, // golomb
     cram_huffman_encode_init,
     cram_byte_array_len_encode_init,
     cram_byte_array_stop_encode_init,
     cram_beta_encode_init,
-    NULL, //cram_subexp_encode_init,
-    NULL,
-    NULL, //cram_gamma_encode_init,
+    NULL, // subexponential (we support decode only)
+    NULL, // golomb rice
+    NULL, // gamma (we support decode only)
 };
 
 cram_codec *cram_encoder_init(enum cram_encoding codec,
                               cram_stats *st,
                               enum cram_external_type option,
                               void *dat,
-                              int version) {
+                              int version, varint_vec *vv) {
     if (st && !st->nvals)
         return NULL;
 
     if (encode_init[codec]) {
         cram_codec *r;
-        if ((r = encode_init[codec](st, option, dat, version)))
+        if ((r = encode_init[codec](st, codec, option, dat, version, vv)))
             r->out = NULL;
+        if (!r) {
+            hts_log_error("Unable to initialise codec of type %s", cram_encoding2str(codec));
+            return NULL;
+        }
+        r->vv = vv;
         return r;
     } else {
         hts_log_error("Unimplemented codec of type %s", cram_encoding2str(codec));
@@ -2109,26 +2317,33 @@ int cram_codec_to_id(cram_codec *c, int *id2) {
     case E_HUFFMAN:
         bnum1 = c->u.huffman.ncodes == 1 ? -2 : -1;
         break;
+
     case E_GOLOMB:
     case E_BETA:
     case E_SUBEXP:
     case E_GOLOMB_RICE:
     case E_GAMMA:
+        // CORE block
         bnum1 = -1;
         break;
+
     case E_EXTERNAL:
         bnum1 = c->u.external.content_id;
         break;
+
     case E_BYTE_ARRAY_LEN:
         bnum1 = cram_codec_to_id(c->u.byte_array_len.len_codec, NULL);
         bnum2 = cram_codec_to_id(c->u.byte_array_len.val_codec, NULL);
         break;
+
     case E_BYTE_ARRAY_STOP:
         bnum1 = c->u.byte_array_stop.content_id;
         break;
+
     case E_NULL:
         bnum1 = -2;
         break;
+
     default:
         hts_log_error("Unknown codec type %d", c->codec);
         bnum1 = -1;
@@ -2161,9 +2376,11 @@ int cram_codec_decoder2encoder(cram_fd *fd, cram_codec *c) {
         c->store = cram_external_encode_store;
         if (c->decode == cram_external_decode_int)
             c->encode = cram_external_encode_int;
-        if (c->decode == cram_external_decode_long)
+        else if (c->decode == cram_external_decode_long)
             c->encode = cram_external_encode_long;
         else if (c->decode == cram_external_decode_char)
+            c->encode = cram_external_encode_char;
+        else if (c->decode == cram_external_decode_block)
             c->encode = cram_external_encode_char;
         else
             return -1;
@@ -2175,11 +2392,13 @@ int cram_codec_decoder2encoder(cram_fd *fd, cram_codec *c) {
         // unify this.
         cram_codec *t = malloc(sizeof(*t));
         if (!t) return -1;
+        t->vv     = c->vv;
         t->codec = E_HUFFMAN;
         t->free = cram_huffman_encode_free;
         t->store = cram_huffman_encode_store;
         t->u.e_huffman.codes = c->u.huffman.codes;
         t->u.e_huffman.nvals = c->u.huffman.ncodes;
+        t->u.e_huffman.option = c->u.huffman.option;
         for (j = 0; j < t->u.e_huffman.nvals; j++) {
             int32_t sym = t->u.e_huffman.codes[j].symbol;
             if (sym >= -1 && sym < MAX_HUFF)
@@ -2224,7 +2443,8 @@ int cram_codec_decoder2encoder(cram_fd *fd, cram_codec *c) {
     case E_BYTE_ARRAY_LEN: {
         cram_codec *t = malloc(sizeof(*t));
         if (!t) return -1;
-        t->codec = E_BYTE_ARRAY_LEN;
+        t->vv     = c->vv;
+        t->codec  = E_BYTE_ARRAY_LEN;
         t->free   = cram_byte_array_len_encode_free;
         t->store  = cram_byte_array_len_encode_store;
         t->encode = cram_byte_array_len_encode;
@@ -2239,6 +2459,7 @@ int cram_codec_decoder2encoder(cram_fd *fd, cram_codec *c) {
         // {len,val}_{encoding,dat} are undefined, but unused.
         // Leaving them unset here means we can test that assertion.
         *c = *t;
+        free(t);
         break;
     }
 
@@ -2254,4 +2475,11 @@ int cram_codec_decoder2encoder(cram_fd *fd, cram_codec *c) {
     }
 
     return 0;
+}
+
+int cram_codec_describe(cram_codec *c, kstring_t *ks) {
+    if (c && c->describe)
+        return c->describe(c, ks);
+    else
+        return ksprintf(ks, "?");
 }

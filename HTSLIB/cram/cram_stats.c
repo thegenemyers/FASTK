@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2012-2014, 2016, 2018 Genome Research Ltd.
+Copyright (c) 2012-2014, 2016, 2018, 2020, 2026 Genome Research Ltd.
 Author: James Bonfield <jkb@sanger.ac.uk>
 
 Redistribution and use in source and binary forms, with or without
@@ -42,8 +42,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <math.h>
 #include <inttypes.h>
 
-#include "cram/cram.h"
-#include "cram/os.h"
+#include "cram.h"
+#include "os.h"
+#include "../htslib/hts_alloc.h"
 
 cram_stats *cram_stats_create(void) {
     return calloc(1, sizeof(cram_stats));
@@ -132,8 +133,9 @@ void cram_stats_dump(cram_stats *st) {
  * Returns the best codec to use.
  */
 enum cram_encoding cram_stats_encoding(cram_fd *fd, cram_stats *st) {
-    int nvals, i, ntot = 0, max_val = 0, min_val = INT_MAX;
+    int nvals, i, max_val = 0, min_val = INT_MAX;
     int *vals = NULL, *freqs = NULL, vals_alloc = 0;
+    int ntot HTS_UNUSED = 0;
 
 #if DEBUG_CRAM_STATS
     cram_stats_dump(st);
@@ -145,11 +147,11 @@ enum cram_encoding cram_stats_encoding(cram_fd *fd, cram_stats *st) {
             continue;
         if (nvals >= vals_alloc) {
             vals_alloc = vals_alloc ? vals_alloc*2 : 1024;
-            int *vals_tmp  = realloc(vals,  vals_alloc * sizeof(int));
-            int *freqs_tmp = realloc(freqs, vals_alloc * sizeof(int));
+            int *vals_tmp  = hts_realloc_p(vals,  sizeof(*vals),  vals_alloc);
+            int *freqs_tmp = hts_realloc_p(freqs, sizeof(*freqs), vals_alloc);
             if (!vals_tmp || !freqs_tmp) {
-                if (vals)  free(vals);
-                if (freqs) free(freqs);
+                free(vals_tmp  ? vals_tmp  : vals);
+                free(freqs_tmp ? freqs_tmp : freqs);
                 return E_HUFFMAN; // Cannot do much else atm
             }
             vals = vals_tmp;
@@ -172,11 +174,11 @@ enum cram_encoding cram_stats_encoding(cram_fd *fd, cram_stats *st) {
 
             if (nvals >= vals_alloc) {
                 vals_alloc = vals_alloc ? vals_alloc*2 : 1024;
-                int *vals_tmp  = realloc(vals,  vals_alloc * sizeof(int));
-                int *freqs_tmp = realloc(freqs, vals_alloc * sizeof(int));
+                int *vals_tmp  = hts_realloc_p(vals,  sizeof(*vals),  vals_alloc);
+                int *freqs_tmp = hts_realloc_p(freqs, sizeof(*freqs), vals_alloc);
                 if (!vals_tmp || !freqs_tmp) {
-                    if (vals)  free(vals);
-                    if (freqs) free(freqs);
+                    free(vals_tmp  ? vals_tmp  : vals);
+                    free(freqs_tmp ? freqs_tmp : freqs);
                     return E_HUFFMAN; // Cannot do much else atm
                 }
                 vals = vals_tmp;
@@ -193,6 +195,8 @@ enum cram_encoding cram_stats_encoding(cram_fd *fd, cram_stats *st) {
     }
 
     st->nvals = nvals;
+    st->min_val = min_val;
+    st->max_val = max_val;
     assert(ntot == st->nsamp);
 
     free(vals);

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2012-2015, 2018 Genome Research Ltd.
+Copyright (c) 2012-2015, 2018, 2020, 2023, 2026 Genome Research Ltd.
 Author: James Bonfield <jkb@sanger.ac.uk>
 
 Redistribution and use in source and binary forms, with or without
@@ -58,6 +58,7 @@ typedef struct {
 typedef struct {
     int ncodes;
     cram_huffman_code *codes;
+    int option;
 } cram_huffman_decoder;
 
 #define MAX_HUFF 128
@@ -109,9 +110,11 @@ typedef struct {
 /*
  * A generic codec structure.
  */
-typedef struct cram_codec {
+struct cram_codec {
     enum cram_encoding codec;
     cram_block *out;
+    varint_vec *vv;
+    int codec_id;
     void (*free)(struct cram_codec *codec);
     int (*decode)(cram_slice *slice, struct cram_codec *codec,
                   cram_block *in, char *out, int *out_size);
@@ -119,6 +122,10 @@ typedef struct cram_codec {
                   char *in, int in_size);
     int (*store)(struct cram_codec *codec, cram_block *b, char *prefix,
                  int version);
+    int (*size)(cram_slice *slice, struct cram_codec *codec);
+    int (*flush)(struct cram_codec *codec);
+    cram_block *(*get_block)(cram_slice *slice, struct cram_codec *codec);
+    int (*describe)(struct cram_codec *codec, kstring_t *ks);
 
     union {
         cram_huffman_decoder         huffman;
@@ -135,16 +142,17 @@ typedef struct cram_codec {
         cram_byte_array_len_encoder  e_byte_array_len;
         cram_beta_decoder            e_beta;
     } u;
-} cram_codec;
+};
 
 const char *cram_encoding2str(enum cram_encoding t);
 
-cram_codec *cram_decoder_init(enum cram_encoding codec, char *data, int size,
+cram_codec *cram_decoder_init(cram_block_compression_hdr *hdr,
+                              enum cram_encoding codec, char *data, int size,
                               enum cram_external_type option,
-                              int version);
+                              int version, varint_vec *vv);
 cram_codec *cram_encoder_init(enum cram_encoding codec, cram_stats *st,
                               enum cram_external_type option, void *dat,
-                              int version);
+                              int version, varint_vec *vv);
 
 //int cram_decode(void *codes, char *in, int in_size, char *out, int *out_size);
 //void cram_decoder_free(void *codes);
@@ -154,16 +162,15 @@ cram_codec *cram_encoder_init(enum cram_encoding codec, cram_stats *st,
 #define GET_BIT_MSB(b,v) (void)(v<<=1, v|=(b->data[b->byte] >> b->bit)&1, b->byte += (--b->bit<0), b->bit&=7)
 
 /*
- * Check that enough bits are left in a block to satisy a bit-based decoder.
+ * Check that enough bits are left in a block to satisfy a bit-based decoder.
  * Return  0 if there are enough
  *         1 if not.
  */
 
-static inline int cram_not_enough_bits(cram_block *blk, int nbits) {
-    if (nbits < 0 ||
-        (blk->byte >= (size_t) blk->uncomp_size && nbits > 0) ||
+static inline int cram_not_enough_bits(cram_block *blk, uint64_t nbits) {
+    if ((blk->byte >= (size_t) blk->uncomp_size && nbits > 0) ||
         (blk->uncomp_size - blk->byte <= INT32_MAX / 8 + 1 &&
-         (int) ((blk->uncomp_size - blk->byte) * 8 + blk->bit - 7) < nbits)) {
+         (blk->uncomp_size - blk->byte) * 8 + blk->bit - 7 < nbits)) {
         return 1;
     }
     return 0;

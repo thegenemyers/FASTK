@@ -1,7 +1,7 @@
 /* The MIT License
 
    Copyright (C) 2011 by Attractive Chaos <attractor@live.co.uk>
-   Copyright (C) 2013-2014, 2016, 2018-2019 Genome Research Ltd.
+   Copyright (C) 2013-2014, 2016, 2018-2020, 2022, 2024-2025 Genome Research Ltd.
 
    Permission is hereby granted, free of charge, to any person obtaining
    a copy of this software and associated documentation files (the
@@ -55,6 +55,18 @@
 #endif
 #endif
 
+// Ensure ssize_t exists within this header. All #includes must precede this,
+// and ssize_t must be undefined again at the end of this header.
+#if defined _MSC_VER && defined _INTPTR_T_DEFINED && !defined _SSIZE_T_DEFINED && !defined ssize_t
+#define HTSLIB_SSIZE_T
+#define ssize_t intptr_t
+#endif
+
+#ifndef EOVERFLOW
+#define HTSLIB_EOVERFLOW
+#define EOVERFLOW ERANGE
+#endif
+
 /* kstring_t is a simple non-opaque type whose fields are likely to be
  * used directly by user code (but see also ks_str() and ks_len() below).
  * A kstring_t object is initialised by either of
@@ -71,7 +83,7 @@ typedef struct kstring_t {
 } kstring_t;
 #endif
 
-typedef struct {
+typedef struct ks_tokaux_t {
 	uint64_t tab[4];
 	int sep, finished;
 	const char *p; // end of the current token
@@ -94,13 +106,13 @@ extern "C" {
 	int ksplit_core(char *s, int delimiter, int *_max, int **_offsets);
 
     HTSLIB_EXPORT
-	char *kstrstr(const char *str, const char *pat, int **_prep);
+	char *kstrstr(const char *str, const char *pat, int **prep);
 
     HTSLIB_EXPORT
-	char *kstrnstr(const char *str, const char *pat, int n, int **_prep);
+	char *kstrnstr(const char *str, const char *pat, int n, int **prep);
 
     HTSLIB_EXPORT
-	void *kmemmem(const void *_str, int n, const void *_pat, int m, int **_prep);
+	void *kmemmem(const void *str, int n, const void *pat, int m, int **prep);
 
 	/* kstrtok() is similar to strtok_r() except that str is not
 	 * modified and both str and sep can be NULL. For efficiency, it is
@@ -109,18 +121,25 @@ extern "C" {
     HTSLIB_EXPORT
 	char *kstrtok(const char *str, const char *sep, ks_tokaux_t *aux);
 
-	/* kgetline() uses the supplied fgets()-like function to read a "\n"-
-	 * or "\r\n"-terminated line from fp.  The line read is appended to the
-	 * kstring without its terminator and 0 is returned; EOF is returned at
-	 * EOF or on error (determined by querying fp, as per fgets()). */
-	typedef char *kgets_func(char *, int, void *);
+    /* kgetline() uses the supplied fgets()-like function to read a "\n"-
+     * or "\r\n"-terminated line from fp.  The line read is appended to the
+     * kstring without its terminator and 0 is returned; EOF is returned at
+     * EOF or on error (determined by querying fp, as per fgets()). */
+    typedef char *kgets_func(char *, int, void *);
     HTSLIB_EXPORT
-	int kgetline(kstring_t *s, kgets_func *fgets, void *fp);
+    int kgetline(kstring_t *s, kgets_func *fgets_fn, void *fp);
 
-    // This matches the signature of hgetln(), apart from the last pointer
-	typedef ssize_t kgets_func2(char *, size_t, void *);
+    /* Convenience function to call kgetline with a FILE * */
     HTSLIB_EXPORT
-	int kgetline2(kstring_t *s, kgets_func2 *fgets, void *fp);
+    int kfgetline(kstring_t *s, FILE *fp);
+
+    /* kgetline2() uses the supplied hgetln()-like function to read a "\n"-
+     * or "\r\n"-terminated line from fp.  The line read is appended to the
+     * ksring without its terminator and 0 is returned; EOF is returned at
+     * EOF or on error (determined by querying fp, as per fgets()). */
+    typedef ssize_t kgets_func2(char *, size_t, void *);
+    HTSLIB_EXPORT
+    int kgetline2(kstring_t *s, kgets_func2 *fgets_fn, void *fp);
 
 #ifdef __cplusplus
 }
@@ -144,9 +163,15 @@ static inline void ks_initialize(kstring_t *s)
 /// Resize a kstring to a given capacity
 static inline int ks_resize(kstring_t *s, size_t size)
 {
-	extern HTSLIB_EXPORT int ks_resize2(kstring_t *s, size_t size);
-
-	if (s->m < size) return ks_resize2(s, size);
+	if (s->m < size) {
+	    char *tmp;
+	    size = (size > (SIZE_MAX>>2)) ? size : size + (size >> 1);
+	    tmp = (char*)realloc(s->s, size);
+	    if (!tmp)
+	        return -1;
+	    s->s = tmp;
+	    s->m = size;
+	}
 	return 0;
 }
 
@@ -155,8 +180,7 @@ static inline int ks_expand(kstring_t *s, size_t expansion)
 {
     size_t new_size = s->l + expansion;
 
-    if (new_size < s->l) // Overflow check
-        return -1;
+    if (new_size < s->l) { errno = EOVERFLOW; return -1; }
     return ks_resize(s, new_size);
 }
 
@@ -218,8 +242,8 @@ static inline void ks_free(kstring_t *s)
 static inline int kputsn(const char *p, size_t l, kstring_t *s)
 {
 	size_t new_sz = s->l + l + 2;
-	if (new_sz <= s->l || ks_resize(s, new_sz) < 0)
-		return EOF;
+	if (new_sz <= s->l) { errno = EOVERFLOW; return EOF; }
+	if (ks_resize(s, new_sz) < 0) return EOF;
 	memcpy(s->s + s->l, p, l);
 	s->l += l;
 	s->s[s->l] = 0;
@@ -228,6 +252,7 @@ static inline int kputsn(const char *p, size_t l, kstring_t *s)
 
 static inline int kputs(const char *p, kstring_t *s)
 {
+	if (!p) { errno = EFAULT; return -1; }
 	return kputsn(p, strlen(p), s);
 }
 
@@ -251,8 +276,8 @@ static inline int kputc_(int c, kstring_t *s)
 static inline int kputsn_(const void *p, size_t l, kstring_t *s)
 {
 	size_t new_sz = s->l + l;
-	if (new_sz < s->l || ks_resize(s, new_sz ? new_sz : 1) < 0)
-		return EOF;
+	if (new_sz < s->l) { errno = EOVERFLOW; return EOF; }
+	if (ks_resize(s, new_sz ? new_sz : 1) < 0) return EOF;
 	memcpy(s->s + s->l, p, l);
 	s->l += l;
 	return l;
@@ -358,17 +383,63 @@ static inline int kputw(int c, kstring_t *s)
 
 static inline int kputll(long long c, kstring_t *s)
 {
-	char buf[32];
-	int i, l = 0;
-	unsigned long long x = c;
-	if (c < 0) x = -x;
-	do { buf[l++] = x%10 + '0'; x /= 10; } while (x > 0);
-	if (c < 0) buf[l++] = '-';
-	if (ks_resize(s, s->l + l + 2) < 0)
-		return EOF;
-	for (i = l - 1; i >= 0; --i) s->s[s->l++] = buf[i];
-	s->s[s->l] = 0;
-	return 0;
+    // Worst case expansion.  One check reduces function size
+    // and aids inlining chance.  Memory overhead is minimal.
+    if (ks_resize(s, s->l + 23) < 0)
+	return EOF;
+
+    unsigned long long x = c;
+    if (c < 0) {
+	x = -x;
+        s->s[s->l++] = '-';
+    }
+
+    if (x <= UINT32_MAX)
+	return kputuw(x, s);
+
+    static const char kputull_dig2r[] =
+        "00010203040506070809"
+        "10111213141516171819"
+        "20212223242526272829"
+        "30313233343536373839"
+        "40414243444546474849"
+        "50515253545556575859"
+        "60616263646566676869"
+        "70717273747576777879"
+        "80818283848586878889"
+        "90919293949596979899";
+    unsigned int l, j;
+    char *cp;
+
+    // Find out how long the number is (could consider clzll)
+    uint64_t m = 1;
+    l = 0;
+    if (sizeof(long long)==sizeof(uint64_t) && x >= 10000000000000000000ULL) {
+	// avoids overflow below
+	l = 20;
+    } else {
+	do {
+	    l++;
+	    m *= 10;
+	} while (x >= m);
+    }
+
+    // Add digits two at a time
+    j = l;
+    cp = s->s + s->l;
+    while (x >= 10) {
+        const char *d = &kputull_dig2r[2*(x%100)];
+        x /= 100;
+        memcpy(&cp[j-=2], d, 2);
+    }
+
+    // Last one (if necessary).  We know that x < 10 by now.
+    if (j == 1)
+        cp[0] = x + '0';
+
+    s->l += l;
+    s->s[s->l] = 0;
+    return 0;
 }
 
 static inline int kputl(long c, kstring_t *s) {
@@ -377,7 +448,7 @@ static inline int kputl(long c, kstring_t *s) {
 
 /*
  * Returns 's' split by delimiter, with *n being the number of components;
- *         NULL on failue.
+ *         NULL on failure.
  */
 static inline int *ksplit(kstring_t *s, int delimiter, int *n)
 {
@@ -385,5 +456,66 @@ static inline int *ksplit(kstring_t *s, int delimiter, int *n)
 	*n = ksplit_core(s->s, delimiter, &max, &offsets);
 	return offsets;
 }
+
+/**
+ *  kinsert_char - inserts a char to kstring
+ *  @param c   - char to insert
+ *  @param pos - position at which to insert, starting from 0
+ *  @param s   - pointer to output string
+ *  Returns 0 on success and -1 on failure
+ *  0 for pos inserts at start and length of current string as pos appends at
+ *  the end.
+ */
+static inline int kinsert_char(char c, size_t pos, kstring_t *s)
+{
+    if (!s || pos > s->l)  {
+        return EOF;
+    }
+    if (ks_resize(s, s->l + 2) < 0) {
+        return EOF;
+    }
+    memmove(s->s + pos + 1, s->s + pos, s->l - pos);
+    s->s[pos] = c;
+    s->s[++s->l] = 0;
+    return 0;
+}
+
+/**
+ *  kinsert_str - inserts a null terminated string to kstring
+ *  @param str - string to insert
+ *  @param pos - position at which to insert, starting from 0
+ *  @param s   - pointer to output string
+ *  Returns 0 on success and -1 on failure
+ *  0 for pos inserts at start and length of current string as pos appends at
+ *  the end. empty string makes no update.
+ */
+static inline int kinsert_str(const char *str, size_t pos, kstring_t *s)
+{
+    size_t len = 0;
+    if (!s || pos > s->l || !str)  {
+        return EOF;
+    }
+    if (!(len = strlen(str))) {
+        return 0;
+    }
+    if (ks_resize(s, s->l + len + 1) < 0) {
+        return EOF;
+    }
+    memmove(s->s + pos + len, s->s + pos, s->l - pos);
+    memcpy(s->s + pos, str, len);
+    s->l += len;
+    s->s[s->l] = '\0';
+    return 0;
+}
+
+#ifdef HTSLIB_SSIZE_T
+#undef HTSLIB_SSIZE_T
+#undef ssize_t
+#endif
+
+#ifdef HTSLIB_EOVERFLOW
+#undef HTSLIB_EOVERFLOW
+#undef EOVERFLOW
+#endif
 
 #endif

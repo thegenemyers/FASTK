@@ -7,7 +7,7 @@
  *  Copyright (C) Richard Durbin, Gene Myers, 2019-
  *
  * HISTORY:
- * Last edited: Dec  1 00:28 2024 (rd109)
+ * Last edited: Dec 13 15:00 2026 (claude)
  * * Dec  3 06:01 2022 (rd109): remove oneWriteHeader(), switch to stdarg for oneWriteComment etc.
  *   * Dec 27 09:46 2019 (gene): style edits
  *   * Created: Sat Feb 23 10:12:43 2019 (rd109)
@@ -20,6 +20,7 @@
 #include <stdio.h>    // for FILE etc.
 #include <stdarg.h>   // for formatted writing in oneWriteComment(), oneAddProvenance()
 #include <stdbool.h>  // for standard bool types
+#include <string.h>   // for memcpy
 #include <limits.h>   // for INT_MAX etc.
 #include <pthread.h>
 
@@ -115,7 +116,8 @@ typedef struct
     bool      isUseListCodec;   // on once enough data collected to train associated codec
     char      binaryTypePack;   // binary code for line type, bit 8 set.
                                 //     bit 0: list compressed
-    I64       listTack;         // accumulated training data for this threads codeCodec (master)
+    I64       listTack;         // training data seen by this thread since it last tried to build
+    OneCodec *listShared;       // threaded write: codec built from all threads, in master info only
   } OneInfo;
 
   // the schema type - the first record is the header spec, then a linked list of primary classes
@@ -192,8 +194,7 @@ typedef struct
     char   binaryTypeUnpack[256];  // invert binary line code to ASCII line character.
     int    share;                  // index if slave of threaded write, +nthreads > 0 if master
     bool   isFinal;                // oneFinalizeCounts has been called on file
-    pthread_mutex_t fieldLock;     // Mutexs to protect training accumumulation stats when threaded
-    pthread_mutex_t listLock;
+    pthread_mutex_t listLock;      // Mutex to protect building the list codec when threaded
     FILE* *tempReadFiles;          // array of file pointers to be used by oneFileReopen()
   } OneFile;                       // the footer will be in the concatenated result.
 
@@ -203,6 +204,11 @@ typedef struct
  *    ROUTINES FOR READING & WRITING ONE FILES IN BOTH ASCII & BINARY (TRANSPARENTLY)
  *
  **********************************************************************************/
+
+char* oneErrorString  (void) ;
+
+  // Gives information on errors for routines that fail, e.g. if oneFileOpenRead() or
+  //   oneFileOpenWrite() returns NULL, or oneFileCheckSchema*() returns false.
 
 //  CREATING AND DESTROYING SCHEMAS
 
@@ -215,8 +221,8 @@ OneSchema *oneSchemaCreateFromText (const char *text) ;
   //      P <primary file type>   // a short string
   //      S <secondary file type> // a short string - any number of these
   //      O <char> <field_list>   // definition of object type - these are indexed
-  //      G <char> <field_list>   // definition of group type - indexed and accumulate stats
   //      D <char> <field_list>   // definition of normal line type
+  //      G <char>                // the current object type "groups" objects of the designated type
   //   <char> must be a lower or upper case letter. By convention upper case letters are used
   //      for objects and records within objects, and lower case letters for groups and records not
   //      assigned to objects, including global and group information.
@@ -225,7 +231,7 @@ OneSchema *oneSchemaCreateFromText (const char *text) ;
   //      Only one list type (STRING, *_LIST or DNA) is allowed per line type.
   //   All the D lines following an O line apply to that object.
   //   By convention comments on each schema definition line explain the definition.
-  //   Example, with lists and strings preceded by their length as required in ONEcode
+  //   Example, with lists and strings preceded by their length as required in ONEcode:
   //      P 3 seq                            this is a sequence file
   //      O S 1 3 DNA                        the DNA sequence - each S line starts an object
   //      D Q 1 6 STRING                     the phred encoded quality score + ASCII 33
@@ -246,10 +252,6 @@ bool oneFileWriteSchema (OneFile *of, char *filename) ;
 
 //  READING ONE FILES:
 
-char* oneErrorString  (void) ; // gives information on errors for routines that fail
-                               // e.g. if oneFileOpenRead() or oneFileOpenWrite() return NULL
-                               // or oneFileCheckSchema*() returns false.
-
 OneFile *oneFileOpenRead (const char *path, OneSchema *schema, const char *type, int nthreads) ;
 
   // Open ONE file 'path', either binary or ascii encoded, for reading.
@@ -258,8 +260,9 @@ OneFile *oneFileOpenRead (const char *path, OneSchema *schema, const char *type,
   //   All header information (if present) is read.
   // 'schema' is also optional.  If it is NULL then the file must contain its own schema.  
   //   If 'schema' is present then it must support 'type', and if the file contains its 
-  //   own schema, then that must match 'schema' where they share line types (there can be
-  //   additional record types in both the file's schema, and in the argument 'schema').
+  //   own schema, then that must match 'schema' where they share line types and there is data
+  //   in the file (there can be additional record types in both the file's schema, and in the
+  //   argument 'schema'), and unused line types in the file schema don't need to match.
   // If nthreads > 1 then nthreads OneFiles are generated as an array and the pointer
   //   to the first, called the master, is returned.  The other nthreads-1 files are
   //   called slaves.  The package routines are aware of when a OneFile argument is a
@@ -271,25 +274,14 @@ bool oneFileCheckSchema (OneFile *of, OneSchema *schema, bool isRequired) ;
 bool oneFileCheckSchemaText (OneFile *of, const char *textSchema) ;
 
   // Checks if file schema is consistent with provided schema.  Mismatches are reported to stderr.
-  // Filetype and all linetypes must match.  File schema can contain additional linetypes.
-  // If isRequired is true then file schema must have all line types in supplied schema.
+  // The filetype must match.  If isRequired is true then file schema must have all linetypes in
+  // supplied schema, and all linetypes must match.  The file schema can contain additional
+  // linetypes. If isRequired is false then only line types present in both the supplied schema and
+  // the file schema, and for which there is data in the file, must match.
   // e.g. if (!oneFileCheckSchemaText (of, "P 3 seq\nD S 1 3 DNA\nD Q 1 6 STRING\nD P 0\n")) die () ;
   // This is provided to enable a program to ensure that its assumptions about data layout
   // are satisfied.
   // It is also used by oneFileOpenRead() with isRequired false to check consistency.
-
-// ACCESSING GENERAL INFORMATION ABOUT THE CONTENTS OF A FILE:
- 
-bool  oneStats (OneFile *of, char lineType, I64 *count, I64 *max, I64 *total) ;
-
-  // Report number of lines of specified lineType, maximum list length, total list length
-
-bool  oneStatsContains (OneFile *of, char objectType, char lineType, I64 *maxCount, I64 *maxTotal) ;
-
-  // Report the largest count of lineType within an objectType, and the highest total list length
-
-#define oneFileName(of)         ((of)->fileName)
-#define oneReferenceCount(of)   ((of)->info['<'] ? (of)->info['<']->accum.count : 0)
 
 // READING DATA:
 
@@ -368,7 +360,7 @@ bool oneInheritDeferred   (OneFile *of, OneFile *source);
   // Add all provenance/reference/deferred entries in source to header of of.  Must be
   //   called before first call to oneWriteLine.
 
-bool oneAddProvenance (OneFile *of, const char *prog, const char *version, char *format, ...);
+bool oneAddProvenance (OneFile *of, const char *prog, const char *version, const char *format, ...);
 bool oneAddReference  (OneFile *of, const char *filename, I64 count);
 bool oneAddDeferred   (OneFile *of, const char *filename);
 
@@ -387,15 +379,21 @@ void oneWriteLine (OneFile *of, char lineType, I64 listLen, void *listBuf);
   // For lists, give the length in the listLen argument, and either place the list data in your
   //   own buffer and give it as listBuf, or put in the line's buffer and set listBuf == NULL.
 
-void oneWriteLineFrom (OneFile *of, OneFile *source) ; // copies a line from source into of
 void oneWriteLineDNA2bit (OneFile *of, char lineType, I64 listLen, U8 *dnaBuf);
 
 // Minor variants of oneWriteLine().
 // Use oneWriteLineDNA2bit for DNA lists if your DNA is already 2-bit compressed.
 
-void oneWriteComment (OneFile *of, char *format, ...); // can not include newline \n chars
+void oneWriteComment (OneFile *of, const char *format, ...); // can not include newline \n chars
 
   // Adds a comment to the current line. Extends line in ascii, adds special line type in binary.
+
+static inline void oneWriteLineFrom (OneFile *of, OneFile *source)
+{ memcpy (of->field, source->field, source->info[(int)source->lineType]->nField*sizeof(OneField)) ;
+  oneWriteLine (of, source->lineType, oneLen(source), _oneList(source)) ;
+  char *s = oneReadComment (source) ; if (s) oneWriteComment (of, "%s", s) ;
+}
+  // utility to transfer a line from source through to ref without the local code knowing the schema
 
 // CLOSING FILES (FOR BOTH READ & WRITE):
 
@@ -404,7 +402,44 @@ void oneFileClose (OneFile *of);
   // Close of (opened either for reading or writing). Finalizes counts, merges theaded files,
   // and writes footer if binary. Frees all non-user memory associated with of.
 
-//  GOTO & BUFFER MANAGEMENT:
+//  FILE INFORMATION, GOTO & BUFFER MANAGEMENT:
+
+#define oneFileName(of) ((of)->fileName)
+
+  // The name of an open OneFile.
+
+bool  oneStats (OneFile *of, char lineType, I64 *count, I64 *max, I64 *total) ;
+
+  // Report number of lines of specified lineType, maximum list length, total list length.
+
+bool  oneStatsContains (OneFile *of, char objectType, char lineType, I64 *maxCount, I64 *maxTotal) ;
+
+  // Report the largest count of lineType within an objectType, and the highest total list length.
+
+#define oneObject(of,i)  ((of) && (of)->info[i] ? (of)->info[i]->accum.count : -1)
+
+  // Returns the number of the object of type lineType currently in.  Works in read
+  // or write mode. 0 if no objects of this type read/written yet. -1 if lineType illegal.
+
+bool oneGoto (OneFile *of, char lineType, I64 i);
+
+  // Goto just before the i'th object of type lineType in the file, so that the next oneReadLine()
+  // call will read its first line. This only works on binary files, which have an index.
+  // The first object is numbered 1. Setting i == 0 goes to the start of the data, i.e. the first
+  // data line of the file after the header. NB oneObject(of,lineType) will return (i-1) immediately
+  // after this call, and will only return i after a call to oneReadLine().
+
+I64 oneCountUntilNext (OneFile *of, char countType, char nextType) ;
+
+  // Returns the number of countType object lines before the next nextType object line.
+  // This can in most cases be used to find how many subobjects there are in a higher level
+  // group object, although the semantics do not precisely match those of oneStatsContains().
+  // Returns -1 on error, e.g. not reading a binary file, types are not object types.
+
+#define oneReferenceCount(of)   ((of)->info['<'] ? (of)->info['<']->accum.count : 0)
+#define oneProvenanceCount(of)  ((of)->info['!'] ? (of)->info['<']->accum.count : 0)
+
+  // Report how many references or provenances there are for this OneFile.
 
 void oneUserBuffer (OneFile *of, char lineType, void *buffer);
 
@@ -413,22 +448,6 @@ void oneUserBuffer (OneFile *of, char lineType, void *buffer);
   //   to revert to a default system buffer if 'buffer' = NULL.  The previous buffer
   //   (if any) is freed.  The user must ensure that a buffer they supply is large
   //   enough. BTW, this buffer is overwritten with each new line read of the given type.
-
-#define oneObject(of,i)  ((of) && (of)->info[i] ? (of)->info[i]->accum.count : -1)
-
-  // Returns the number of the object of type lineType currently in.  Works in read
-  // or write mode.  0 if no objects of this type read/written yet. -1 if lineType illegal.
-
-bool oneGoto (OneFile *of, char lineType, I64 i);
-
-  // Goto i'th object in the file. This only works on binary files, which have an index.
-  // The first object is numbered 1. Setting i == 0 goes to the first data line of the file
-  // after the header.
-
-I64 oneCountUntilNext (OneFile *of, char countType, char nextType) ;
-
-  // returns the number of countType object lines before the next nextType object line
-  // returns -1 on error, e.g. not reading a binary file, types are not object types
 
 /***********************************************************************************
  *

@@ -1,7 +1,7 @@
 /* The MIT License
 
    Copyright (c) 2008, 2009, 2011 by Attractive Chaos <attractor@live.co.uk>
-   Copyright (C) 2014-2015, 2018 Genome Research Ltd.
+   Copyright (C) 2014-2015, 2018, 2024-2026 Genome Research Ltd.
 
    Permission is hereby granted, free of charge, to any person obtaining
    a copy of this software and associated documentation files (the
@@ -129,6 +129,7 @@ int main() {
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+
 #include "kstring.h"
 #include "kroundup.h"
 
@@ -246,6 +247,14 @@ static const double __ac_HASH_UPPER = 0.77;
 	}																	\
 	SCOPE int kh_resize_##name(kh_##name##_t *h, khint_t new_n_buckets) \
 	{ /* This function uses 0.25*n_buckets bytes of working space instead of [sizeof(key_t+val_t)+.25]*n_buckets. */ \
+		const int small_size_t = sizeof(size_t)/2 < sizeof(khint_t);	\
+		const int big_keys = sizeof(khkey_t) > ((size_t) 1 << sizeof(size_t) * 4); \
+		const int big_vals = sizeof(khval_t) > ((size_t) 1 << sizeof(size_t) * 4); \
+		const khint_t max_n_buckets = (khint_t) 1 << (sizeof(khint_t) * 8 - 1); \
+		if (new_n_buckets > max_n_buckets) { /* Prevent overflow on roundup */ \
+			errno = ENOMEM; /* Not quite true, but close enough*/ 		\
+			return -1;													\
+		}																\
 		khint32_t *new_flags = 0;										\
 		khint_t j = 1;													\
 		{																\
@@ -257,10 +266,22 @@ static const double __ac_HASH_UPPER = 0.77;
 				if (!new_flags) return -1;								\
 				memset(new_flags, 0xaa, __ac_fsize(new_n_buckets) * sizeof(khint32_t)); \
 				if (h->n_buckets < new_n_buckets) {	/* expand */		\
+					if ((small_size_t || big_keys)						\
+						&& SIZE_MAX / new_n_buckets < sizeof(khkey_t)) { \
+						kfree(new_flags);								\
+						errno = ENOMEM;									\
+						return -1;										\
+					}													\
 					khkey_t *new_keys = (khkey_t*)krealloc((void *)h->keys, new_n_buckets * sizeof(khkey_t)); \
 					if (!new_keys) { kfree(new_flags); return -1; }		\
 					h->keys = new_keys;									\
 					if (kh_is_map) {									\
+						if ((small_size_t || big_vals)					\
+							&& SIZE_MAX / new_n_buckets < sizeof(khkey_t)) { \
+							kfree(new_flags);							\
+							errno = ENOMEM;								\
+							return -1;									\
+						}												\
 						khval_t *new_vals = (khval_t*)krealloc((void *)h->vals, new_n_buckets * sizeof(khval_t)); \
 						if (!new_vals) { kfree(new_flags); return -1; }	\
 						h->vals = new_vals;								\
@@ -296,8 +317,13 @@ static const double __ac_HASH_UPPER = 0.77;
 				}														\
 			}															\
 			if (h->n_buckets > new_n_buckets) { /* shrink the hash table */ \
-				h->keys = (khkey_t*)krealloc((void *)h->keys, new_n_buckets * sizeof(khkey_t)); \
-				if (kh_is_map) h->vals = (khval_t*)krealloc((void *)h->vals, new_n_buckets * sizeof(khval_t)); \
+				/* As we're shrinking, it should be safe to ignore (unlikely) realloc failures as the old buffer will still be left intact */ \
+				khkey_t *new_keys = (khkey_t*)krealloc((void *)h->keys, new_n_buckets * sizeof(khkey_t)); \
+				if (new_keys) h->keys = new_keys;						\
+				if (kh_is_map) {										\
+					khval_t *new_vals = (khval_t*)krealloc((void *)h->vals, new_n_buckets * sizeof(khval_t)); \
+					if (new_vals) h->vals = new_vals;					\
+				}														\
 			}															\
 			kfree(h->flags); /* free the working space */				\
 			h->flags = new_flags;										\
@@ -306,6 +332,28 @@ static const double __ac_HASH_UPPER = 0.77;
 			h->upper_bound = (khint_t)(h->n_buckets * __ac_HASH_UPPER + 0.5); \
 		}																\
 		return 0;														\
+	}																	\
+	SCOPE int kh_grow_to_fit_##name(kh_##name##_t *h, khint_t n_items)	\
+	{																	\
+		khint_t n_buckets;												\
+		khint_t resize_limit = (khint_t) ((double) INT_MAX * __ac_HASH_UPPER); \
+		if (n_items < h->upper_bound - h->size) {						\
+			/* Should be big enough ... */								\
+			if (n_items < h->upper_bound - h->n_occupied)				\
+				return 0; /* ... even accounting for deleted items */	\
+			/* otherwise need to remove them */							\
+			return kh_resize_##name(h, h->n_buckets - 1);				\
+		}																\
+		if (UINT_MAX - h->size < n_items)								\
+			return -2;													\
+		n_items += h->size;												\
+		if (n_items >= resize_limit)									\
+			return -2;													\
+		n_buckets = n_items > 0 ? n_items : 1;							\
+		kroundup32(n_buckets);											\
+		if (n_buckets * __ac_HASH_UPPER + 0.5 < n_items)				\
+			n_buckets *= 2;												\
+		return kh_resize_##name(h, n_buckets);							\
 	}																	\
 	SCOPE khint_t kh_put_##name(kh_##name##_t *h, khkey_t key, int *ret) \
 	{																	\
@@ -355,7 +403,39 @@ static const double __ac_HASH_UPPER = 0.77;
 			__ac_set_isdel_true(h->flags, x);							\
 			--h->size;													\
 		}																\
-	}
+	}                                                                   \
+    SCOPE int kh_stats_##name(kh_##name##_t *h, khint_t *empty,         \
+                              khint_t *deleted, khint_t *hist_size,     \
+                              khint_t **hist_out)                       \
+    {                                                                   \
+        khint_t i, *hist = NULL, dist_max = 0, k, dist, step;           \
+        khint_t mask = h->n_buckets - 1;                                \
+        *empty = *deleted = *hist_size = 0;                             \
+        hist = (khint_t *) calloc(1, sizeof(*hist));                    \
+        if (!hist) { return -1; }                                       \
+        for (i = kh_begin(h); i < kh_end(h); ++i) {                     \
+            if (__ac_isempty(h->flags, i)) { (*empty)++; continue; }      \
+            if (__ac_isdel(h->flags, i)) { (*deleted)++; continue; }      \
+            k = __hash_func(h->keys[i]) & (h->n_buckets - 1);           \
+            dist = 0;                                                   \
+            step = 0;                                                   \
+            while (k != i) {                                            \
+                dist++;                                                 \
+                k = (k + (++step)) & mask;                              \
+            }                                                           \
+            if (dist_max <= dist) {                                     \
+                khint_t *new_hist = (khint_t *) realloc(hist, sizeof(*new_hist) * (dist + 1)); \
+                if (!new_hist) { free(hist); return -1; }               \
+                for (k = dist_max + 1; k <= dist; k++) new_hist[k] = 0; \
+                hist = new_hist;                                        \
+                dist_max = dist;                                        \
+            }                                                           \
+            hist[dist]++;                                               \
+        }                                                               \
+        *hist_out = hist;                                               \
+        *hist_size = dist_max + 1;                                      \
+        return 0;                                                       \
+    }
 
 #define KHASH_DECLARE(name, khkey_t, khval_t)		 					\
 	__KHASH_TYPE(name, khkey_t, khval_t) 								\
@@ -390,6 +470,7 @@ static const double __ac_HASH_UPPER = 0.77;
   @abstract     64-bit integer comparison function
  */
 #define kh_int64_hash_equal(a, b) ((a) == (b))
+
 /*! @function
   @abstract     const char* hash function
   @param  s     Pointer to a null terminated string
@@ -401,12 +482,28 @@ static kh_inline khint_t __ac_X31_hash_string(const char *s)
 	if (h) for (++s ; *s; ++s) h = (h << 5) - h + (khint_t)*s;
 	return h;
 }
+
+/*! @function
+  @abstract     const char* FNV1a hash function
+  @param  s     Pointer to a null terminated string
+  @return       The hash value
+ */
+static kh_inline khint_t __ac_FNV1a_hash_string(const char *s)
+{
+	const khint_t offset_basis = 2166136261;
+	const khint_t FNV_prime = 16777619;
+	khint_t h = offset_basis;
+	for (; *s; ++s) h = (h ^ (uint8_t) *s) * FNV_prime;
+	return h;
+}
+
 /*! @function
   @abstract     Another interface to const char* hash function
   @param  key   Pointer to a nul terminated string [const char*]
   @return       The hash value [khint_t]
  */
-#define kh_str_hash_func(key) __ac_X31_hash_string(key)
+#define kh_str_hash_func(key) __ac_FNV1a_hash_string(key)
+
 /*! @function
   @abstract     Const char* comparison function
  */
@@ -425,12 +522,29 @@ static kh_inline khint_t __ac_X31_hash_kstring(const kstring_t ks)
 		h = (h << 5) - h + (khint_t)ks.s[i];
 	return h;
 }
+
+/*! @function
+  @abstract     Kstring hash function
+  @param  s     Pointer to a kstring
+  @return       The hash value
+ */
+static kh_inline khint_t __ac_FNV1a_hash_kstring(const kstring_t ks)
+{
+	const khint_t offset_basis = 2166136261;
+	const khint_t FNV_prime = 16777619;
+	khint_t h = offset_basis;
+	size_t i;
+	for (i = 0; i < ks.l; i++)
+		h = (h ^ (uint8_t) ks.s[i]) * FNV_prime;
+	return h;
+}
+
 /*! @function
   @abstract     Interface to kstring hash function.
   @param  key   Pointer to a khash; permits hashing on non-nul terminated strings.
   @return       The hash value [khint_t]
  */
-#define kh_kstr_hash_func(key) __ac_X31_hash_kstring(key)
+#define kh_kstr_hash_func(key) __ac_FNV1a_hash_kstring(key)
 /*! @function
   @abstract     kstring comparison function
  */
@@ -446,7 +560,7 @@ static kh_inline khint_t __ac_Wang_hash(khint_t key)
     key ^=  (key >> 16);
     return key;
 }
-#define kh_int_hash_func2(k) __ac_Wang_hash((khint_t)key)
+#define kh_int_hash_func2(key) __ac_Wang_hash((khint_t)(key))
 
 /* --- END OF HASH FUNCTIONS --- */
 
@@ -486,6 +600,21 @@ static kh_inline khint_t __ac_Wang_hash(khint_t key)
   @param  s     New size [khint_t]
  */
 #define kh_resize(name, h, s) kh_resize_##name(h, s)
+
+/*! @function
+  @abstract     Grow a hash table to fit given number of items.
+  @param  name  Name of the hash table [symbol]
+  @param  h     Pointer to the hash table [khash_t(name)*]
+  @param  n     Number of items [khint_t]
+  @return  0 on success
+		  -1 on failure to allocate memory
+		  -2 adding @p n items would exceed the maximum capacity of the table
+  Unlike ks_resize(), this function takes account of the load factor
+  of the hash table when allocating space.  After a successful return,
+  it will be possible to add @p n items to the table without triggering
+  another resize.
+ */
+#define kh_grow_to_fit(name, h, n) kh_grow_to_fit_##name(h, n)
 
 /*! @function
   @abstract     Insert a key to the hash table.
@@ -603,7 +732,20 @@ static kh_inline khint_t __ac_Wang_hash(khint_t key)
 		code;												\
 	} }
 
-/* More conenient interfaces */
+/*! @function
+  @abstract  Gather hash table statistics
+  @param  name            Name of the hash table [symbol]
+  @param  h               Pointer to the hash table [khash_t(name)*]
+  @param  empty[out]      Number of empty hash bins
+  @param  deleted[out]    Number of hash bins with the deleted flag
+  @param  hist_size[out]  Size of @p hist array
+  @param  hist[out]       Probe count histogram
+  @return 0 on success; -1 on failure
+ */
+#define kh_stats(name, h, empty, deleted, hist_size, hist) \
+    kh_stats_##name(h, empty, deleted, hist_size, hist)
+
+/* More convenient interfaces */
 
 /*! @function
   @abstract     Instantiate a hash set containing integer keys

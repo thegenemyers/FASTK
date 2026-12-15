@@ -1,6 +1,6 @@
 /*  hfile.c -- buffered low-level input/output streams.
 
-    Copyright (C) 2013-2020 Genome Research Ltd.
+    Copyright (C) 2013-2021, 2023-2025 Genome Research Ltd.
 
     Author: John Marshall <jm18@sanger.ac.uk>
 
@@ -107,12 +107,20 @@ hFILE *hfile_init(size_t struct_size, const char *mode, size_t capacity)
     hFILE *fp = (hFILE *) malloc(struct_size);
     if (fp == NULL) goto error;
 
-    if (capacity == 0) capacity = 32768;
-    // FIXME For now, clamp input buffer sizes so mpileup doesn't eat memory
-    if (strchr(mode, 'r') && capacity > 32768) capacity = 32768;
+    const int maxcap = 128*1024;
 
+    if (capacity == 0) capacity = maxcap;
+    // FIXME For now, clamp input buffer sizes so mpileup doesn't eat memory
+    if (strchr(mode, 'r') && capacity > maxcap) capacity = maxcap;
+
+#ifdef HAVE_POSIX_MEMALIGN
+    fp->buffer = NULL;
+    if (posix_memalign((void **)&fp->buffer, 256, capacity) < 0)
+        goto error;
+#else
     fp->buffer = (char *) malloc(capacity);
     if (fp->buffer == NULL) goto error;
+#endif
 
     fp->begin = fp->end = fp->buffer;
     fp->limit = &fp->buffer[capacity];
@@ -121,6 +129,7 @@ hFILE *hfile_init(size_t struct_size, const char *mode, size_t capacity)
     fp->at_eof = 0;
     fp->mobile = 1;
     fp->readonly = (strchr(mode, 'r') && ! strchr(mode, '+'));
+    fp->preserve = 0;
     fp->has_errno = 0;
     return fp;
 
@@ -143,6 +152,7 @@ hFILE *hfile_init_fixed(size_t struct_size, const char *mode,
     fp->at_eof = 1;
     fp->mobile = 0;
     fp->readonly = (strchr(mode, 'r') && ! strchr(mode, '+'));
+    fp->preserve = 0;
     fp->has_errno = 0;
     return fp;
 }
@@ -285,6 +295,19 @@ char *hgets(char *buffer, int size, hFILE *fp)
         return NULL;
     }
     return hgetln(buffer, size, fp) > 0 ? buffer : NULL;
+}
+
+// Wrap around hgets() to get the right signature for kgets_func
+static char *hgets_wrapper(char *buffer, int size, void *fp)
+{
+    return hgets(buffer, size, (hFILE *) fp);
+}
+
+int khgetline(struct kstring_t *kstr, hFILE *fp)
+{
+    if (!kstr || !fp)
+        return EOF;
+    return kgetline(kstr, hgets_wrapper, fp);
 }
 
 ssize_t hpeek(hFILE *fp, void *buffer, size_t nbytes)
@@ -482,8 +505,10 @@ int hclose(hFILE *fp)
     int err = fp->has_errno;
 
     if (writebuffer_is_nonempty(fp) && hflush(fp) < 0) err = fp->has_errno;
-    if (fp->backend->close(fp) < 0) err = errno;
-    hfile_destroy(fp);
+    if (!fp->preserve) {
+        if (fp->backend->close(fp) < 0) err = errno;
+        hfile_destroy(fp);
+    }
 
     if (err) {
         errno = err;
@@ -495,6 +520,8 @@ int hclose(hFILE *fp)
 void hclose_abruptly(hFILE *fp)
 {
     int save = errno;
+    if (fp->preserve)
+        return;
     if (fp->backend->close(fp) < 0) { /* Ignore subsequent errors */ }
     hfile_destroy(fp);
     errno = save;
@@ -524,7 +551,7 @@ void hclose_abruptly(hFILE *fp)
 typedef struct {
     hFILE base;
     int fd;
-    unsigned is_socket:1;
+    unsigned is_socket:1, is_shared:1;
 } hFILE_fd;
 
 static ssize_t fd_read(hFILE *fpv, void *buffer, size_t nbytes)
@@ -564,6 +591,16 @@ static ssize_t fd_write(hFILE *fpv, const void *buffer, size_t nbytes)
 static off_t fd_seek(hFILE *fpv, off_t offset, int whence)
 {
     hFILE_fd *fp = (hFILE_fd *) fpv;
+#ifdef _WIN32
+    // On windows lseek can return non-zero values even on a pipe.  Instead
+    // it's likely to seek somewhere within the pipe memory buffer.
+    // This breaks bgzf_check_EOF among other things.
+    if (GetFileType((HANDLE)_get_osfhandle(fp->fd)) == FILE_TYPE_PIPE) {
+        errno = ESPIPE;
+        return -1;
+    }
+#endif
+
     return lseek(fp->fd, offset, whence);
 }
 
@@ -589,6 +626,10 @@ static int fd_close(hFILE *fpv)
 {
     hFILE_fd *fp = (hFILE_fd *) fpv;
     int ret;
+
+    // If we don't own the fd, return successfully without actually closing it
+    if (fp->is_shared) return 0;
+
     do {
 #ifdef HAVE_CLOSESOCKET
         ret = fp->is_socket? closesocket(fp->fd) : close(fp->fd);
@@ -609,7 +650,12 @@ static size_t blksize(int fd)
 #ifdef HAVE_STRUCT_STAT_ST_BLKSIZE
     struct stat sbuf;
     if (fstat(fd, &sbuf) != 0) return 0;
-    return sbuf.st_blksize;
+
+    // Pipes/FIFOs on linux return 4Kb here often, but it's much too small
+    // for performant I/O.
+    return S_ISFIFO(sbuf.st_mode)
+        ? 128*1024
+        : sbuf.st_blksize;
 #else
     return 0;
 #endif
@@ -626,6 +672,7 @@ static hFILE *hopen_fd(const char *filename, const char *mode)
 
     fp->fd = fd;
     fp->is_socket = 0;
+    fp->is_shared = 0;
     fp->base.backend = &fd_backend;
     return &fp->base;
 
@@ -642,7 +689,8 @@ error:
 static hFILE *hpreload(hFILE *fp) {
     hFILE *mem_fp;
     char *buf = NULL;
-    off_t buf_sz = 0, buf_a = 0, buf_inc = 8192, len;
+    size_t buf_sz = 0, buf_a = 0, buf_inc = 8192;
+    ssize_t len;
 
     for (;;) {
         if (buf_a - buf_sz < 5000) {
@@ -659,20 +707,22 @@ static hFILE *hpreload(hFILE *fp) {
             break;
     }
 
-    if (len < 0) goto err;
-    mem_fp = hfile_init_fixed(sizeof(hFILE), "r", buf, buf_sz, buf_a);
-    if (!mem_fp) goto err;
-    mem_fp->backend = &mem_backend;
+    if (len < 0) goto err;   // Read error
 
-    if (hclose(fp) < 0) {
-        hclose_abruptly(mem_fp);
-        goto err;
-    }
+    if (hclose(fp) < 0)
+        goto err_fp_closed;
+
+    mem_fp = hfile_init_fixed(sizeof(hFILE), "r", buf, buf_sz, buf_a);
+    if (!mem_fp)
+        goto err_fp_closed;
+
+    mem_fp->backend = &mem_backend;
     return mem_fp;
 
  err:
-    free(buf);
     hclose_abruptly(fp);
+ err_fp_closed:
+    free(buf);
     return NULL;
 }
 
@@ -682,7 +732,7 @@ static int is_preload_url_remote(const char *url){
 
 static hFILE *hopen_preload(const char *url, const char *mode){
     hFILE* fp = hopen(url + 8, mode);
-    return hpreload(fp);
+    return fp ? hpreload(fp) : NULL;
 }
 
 hFILE *hdopen(int fd, const char *mode)
@@ -692,6 +742,7 @@ hFILE *hdopen(int fd, const char *mode)
 
     fp->fd = fd;
     fp->is_socket = (strchr(mode, 's') != NULL);
+    fp->is_shared = (strchr(mode, 'S') != NULL);
     fp->base.backend = &fd_backend;
     return &fp->base;
 }
@@ -713,10 +764,12 @@ static hFILE *hopen_fd_fileuri(const char *url, const char *mode)
 static hFILE *hopen_fd_stdinout(const char *mode)
 {
     int fd = (strchr(mode, 'r') != NULL)? STDIN_FILENO : STDOUT_FILENO;
+    char mode_shared[101];
+    snprintf(mode_shared, sizeof mode_shared, "S%s", mode);
 #if defined HAVE_SETMODE && defined O_BINARY
     if (setmode(fd, O_BINARY) < 0) return NULL;
 #endif
-    return hdopen(fd, mode);
+    return hdopen(fd, mode_shared);
 }
 
 HTSLIB_EXPORT
@@ -848,7 +901,7 @@ char *hfile_mem_get_buffer(hFILE *file, size_t *length) {
     }
 
     if (length)
-        *length = file->buffer - file->limit;
+        *length = file->end - file->buffer;
 
     return file->buffer;
 }
@@ -860,11 +913,18 @@ char *hfile_mem_steal_buffer(hFILE *file, size_t *length) {
     return buf;
 }
 
+// open() stub for mem: which only works with the vopen() interface
+// Use 'data:,' for data encoded in the URL
+static hFILE *hopen_not_supported(const char *fname, const char *mode) {
+    errno = EINVAL;
+    return NULL;
+}
+
 int hfile_plugin_init_mem(struct hFILE_plugin *self)
 {
     // mem files are declared remote so they work with a tabix index
     static const struct hFILE_scheme_handler handler =
-            {NULL, hfile_always_remote, "mem", 2000 + 50, hopenv_mem};
+            {hopen_not_supported, hfile_always_remote, "mem", 2000 + 50, hopenv_mem};
     self->name = "mem";
     hfile_add_scheme_handler("mem", &handler);
     return 0;
@@ -899,7 +959,7 @@ static hFILE *crypt4gh_needed(const char *url, const char *mode)
 int hfile_plugin_init_crypt4gh_needed(struct hFILE_plugin *self)
 {
     static const struct hFILE_scheme_handler handler =
-        { crypt4gh_needed, NULL, "crypt4gh-needed", 0, NULL };
+        { crypt4gh_needed, hfile_always_local, "crypt4gh-needed", 0, NULL };
     self->name = "crypt4gh-needed";
     hfile_add_scheme_handler("crypt4gh", &handler);
     return 0;
@@ -923,23 +983,31 @@ struct hFILE_plugin_list {
 static struct hFILE_plugin_list *plugins = NULL;
 static pthread_mutex_t plugins_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void hfile_exit()
+void hfile_shutdown(int do_close_plugin)
 {
     pthread_mutex_lock(&plugins_lock);
 
-    kh_destroy(scheme_string, schemes);
+    if (schemes) {
+        kh_destroy(scheme_string, schemes);
+        schemes = NULL;
+    }
 
     while (plugins != NULL) {
         struct hFILE_plugin_list *p = plugins;
         if (p->plugin.destroy) p->plugin.destroy();
 #ifdef ENABLE_PLUGINS
-        if (p->plugin.obj) close_plugin(p->plugin.obj);
+        if (p->plugin.obj && do_close_plugin) close_plugin(p->plugin.obj);
 #endif
         plugins = p->next;
         free(p);
     }
 
     pthread_mutex_unlock(&plugins_lock);
+}
+
+static void hfile_exit(void)
+{
+    hfile_shutdown(0);
     pthread_mutex_destroy(&plugins_lock);
 }
 
@@ -990,6 +1058,10 @@ void hfile_add_scheme_handler(const char *scheme,
                               const struct hFILE_scheme_handler *handler)
 {
     int absent;
+    if (handler->open == NULL || handler->isremote == NULL) {
+        hts_log_warning("Couldn't register scheme handler for %s: missing method", scheme);
+        return;
+    }
     if (!schemes) {
         if (try_exe_add_scheme_handler(scheme, handler) != 0) {
             hts_log_warning("Couldn't register scheme handler for %s", scheme);
@@ -997,6 +1069,11 @@ void hfile_add_scheme_handler(const char *scheme,
         return;
     }
     khint_t k = kh_put(scheme_string, schemes, scheme, &absent);
+    if (absent < 0) {
+        hts_log_warning("Couldn't register scheme handler for %s : %s",
+                        scheme, strerror(errno));
+        return;
+    }
     if (absent || priority(handler) > priority(kh_value(schemes, k))) {
         kh_value(schemes, k) = handler;
     }
@@ -1006,7 +1083,10 @@ static int init_add_plugin(void *obj, int (*init)(struct hFILE_plugin *),
                            const char *pluginname)
 {
     struct hFILE_plugin_list *p = malloc (sizeof (struct hFILE_plugin_list));
-    if (p == NULL) abort();
+    if (p == NULL) {
+        hts_log_debug("Failed to allocate memory for plugin \"%s\"", pluginname);
+        return -1;
+    }
 
     p->plugin.api_version = 1;
     p->plugin.obj = obj;
@@ -1027,7 +1107,11 @@ static int init_add_plugin(void *obj, int (*init)(struct hFILE_plugin *),
     return 0;
 }
 
-static void load_hfile_plugins()
+/*
+ * Returns 0 on success,
+ *        <0 on failure
+ */
+static int load_hfile_plugins(void)
 {
     static const struct hFILE_scheme_handler
         data = { hopen_mem, hfile_always_local, "built-in", 80 },
@@ -1035,12 +1119,12 @@ static void load_hfile_plugins()
         preload = { hopen_preload, is_preload_url_remote, "built-in", 80 };
 
     schemes = kh_init(scheme_string);
-    if (schemes == NULL) abort();
+    if (schemes == NULL)
+        return -1;
 
     hfile_add_scheme_handler("data", &data);
     hfile_add_scheme_handler("file", &file);
     hfile_add_scheme_handler("preload", &preload);
-    init_add_plugin(NULL, hfile_plugin_init_net, "knetfile");
     init_add_plugin(NULL, hfile_plugin_init_mem, "mem");
     init_add_plugin(NULL, hfile_plugin_init_crypt4gh_needed, "crypt4gh-needed");
 
@@ -1068,7 +1152,6 @@ static void load_hfile_plugins()
 #endif
 #ifdef ENABLE_S3
     init_add_plugin(NULL, hfile_plugin_init_s3, "s3");
-    init_add_plugin(NULL, hfile_plugin_init_s3_write, "s3w");
 #endif
 
 #endif
@@ -1077,6 +1160,8 @@ static void load_hfile_plugins()
     // carry on; then eventually when the program exits, we'll merely close
     // down the plugins uncleanly, as if we had aborted.
     (void) atexit(hfile_exit);
+
+    return 0;
 }
 
 /* A filename like "foo:bar" in which we don't recognise the scheme is
@@ -1110,12 +1195,127 @@ static const struct hFILE_scheme_handler *find_scheme_handler(const char *s)
     scheme[i] = '\0';
 
     pthread_mutex_lock(&plugins_lock);
-    if (! schemes) load_hfile_plugins();
+    if (!schemes && load_hfile_plugins() < 0) {
+        pthread_mutex_unlock(&plugins_lock);
+        return NULL;
+    }
     pthread_mutex_unlock(&plugins_lock);
 
     khint_t k = kh_get(scheme_string, schemes, scheme);
     return (k != kh_end(schemes))? kh_value(schemes, k) : &unknown_scheme;
 }
+
+
+/***************************
+ * Library introspection functions
+ ***************************/
+
+/*
+ * Fills out sc_list[] with the list of known URL schemes.
+ * This can be restricted to just ones from a specific plugin,
+ * or all (plugin == NULL).
+ *
+ * Returns number of schemes found on success;
+ *        -1 on failure.
+ */
+HTSLIB_EXPORT
+int hfile_list_schemes(const char *plugin, const char *sc_list[], int *nschemes)
+{
+    pthread_mutex_lock(&plugins_lock);
+    if (!schemes && load_hfile_plugins() < 0) {
+        pthread_mutex_unlock(&plugins_lock);
+        return -1;
+    }
+    pthread_mutex_unlock(&plugins_lock);
+
+    khiter_t k;
+    int ns = 0;
+
+    for (k = kh_begin(schemes); k != kh_end(schemes); k++) {
+        if (!kh_exist(schemes, k))
+            continue;
+
+        const struct hFILE_scheme_handler *s = kh_value(schemes, k);
+        if (plugin && strcmp(s->provider, plugin) != 0)
+            continue;
+
+        if (ns < *nschemes)
+            sc_list[ns] = kh_key(schemes, k);
+        ns++;
+    }
+
+    if (*nschemes > ns)
+        *nschemes = ns;
+
+    return ns;
+}
+
+
+/*
+ * Fills out plist[] with the list of known hFILE plugins.
+ *
+ * Returns number of schemes found on success;
+ *        -1 on failure
+ */
+HTSLIB_EXPORT
+int hfile_list_plugins(const char *plist[], int *nplugins)
+{
+    pthread_mutex_lock(&plugins_lock);
+    if (!schemes && load_hfile_plugins() < 0) {
+        pthread_mutex_unlock(&plugins_lock);
+        return -1;
+    }
+    pthread_mutex_unlock(&plugins_lock);
+
+    int np = 0;
+    if (*nplugins)
+        plist[np++] = "built-in";
+
+    struct hFILE_plugin_list *p = plugins;
+    while (p) {
+        if (np < *nplugins)
+            plist[np] = p->plugin.name;
+
+        p = p->next;
+        np++;
+    }
+
+    if (*nplugins > np)
+        *nplugins = np;
+
+    return np;
+}
+
+
+/*
+ * Tests for the presence of a specific hFILE plugin.
+ *
+ * Returns 1 if true
+ *         0 otherwise
+ */
+HTSLIB_EXPORT
+int hfile_has_plugin(const char *name)
+{
+    pthread_mutex_lock(&plugins_lock);
+    if (!schemes && load_hfile_plugins() < 0) {
+        pthread_mutex_unlock(&plugins_lock);
+        return -1;
+    }
+    pthread_mutex_unlock(&plugins_lock);
+
+    struct hFILE_plugin_list *p = plugins;
+    while (p) {
+        if (strcmp(p->plugin.name, name) == 0)
+            return 1;
+        p = p->next;
+    }
+
+    return 0;
+}
+
+/***************************
+ * hFILE interface proper
+ ***************************/
 
 hFILE *hopen(const char *fname, const char *mode, ...)
 {
@@ -1186,4 +1386,83 @@ char *haddextension(struct kstring_t *buffer, const char *filename,
         kputs(new_extension, buffer) >= 0 &&
         kputs(trailing, buffer) >= 0) return buffer->s;
     else return NULL;
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ * Minimal stub functions for knet, added after the removal of
+ * hfile_net.c and knetfile.c.
+ *
+ * They exist purely for ABI compatibility, but are simply wrappers to
+ * hFILE.  API should be compatible except knet_fileno (unused?).
+ *
+ * CULL THESE and knetfile.h at the next .so version bump.
+ */
+typedef struct knetFile_s {
+    // As per htslib/knetfile.h.  Duplicated here as we don't wish to
+    // have any dependence on the deprecated knetfile.h interface, plus
+    // it's hopefully only temporary.
+    int type, fd;
+    int64_t offset;
+    char *host, *port;
+    int ctrl_fd, pasv_ip[4], pasv_port, max_response, no_reconnect, is_ready;
+    char *response, *retr, *size_cmd;
+    int64_t seek_offset;
+    int64_t file_size;
+    char *path, *http_host;
+
+    // Our local addition
+    hFILE *hf;
+} knetFile;
+
+HTSLIB_EXPORT
+knetFile *knet_open(const char *fn, const char *mode) {
+    knetFile *fp = calloc(1, sizeof(*fp));
+    if (!fp) return NULL;
+    if (!(fp->hf = hopen(fn, mode))) {
+        free(fp);
+        return NULL;
+    }
+
+    // FD backend is the only one implementing knet_fileno
+    fp->fd = fp->hf->backend == &fd_backend
+        ? ((hFILE_fd *)fp->hf)->fd
+        : -1;
+
+    return fp;
+}
+
+HTSLIB_EXPORT
+knetFile *knet_dopen(int fd, const char *mode) {
+    knetFile *fp = calloc(1, sizeof(*fp));
+    if (!fp) return NULL;
+    if (!(fp->hf = hdopen(fd, mode))) {
+        free(fp);
+        return NULL;
+    }
+    fp->fd = fd;
+    return fp;
+}
+
+HTSLIB_EXPORT
+ssize_t knet_read(knetFile *fp, void *buf, size_t len) {
+    ssize_t r = hread(fp->hf, buf, len);
+    fp->offset += r>0?r:0;
+    return r;
+}
+
+HTSLIB_EXPORT
+off_t knet_seek(knetFile *fp, off_t off, int whence) {
+    off_t r = hseek(fp->hf, off, whence);
+    if (r >= 0)
+        fp->offset = r;
+    return r;
+}
+
+HTSLIB_EXPORT
+int knet_close(knetFile *fp) {
+    int r = hclose(fp->hf);
+    free(fp);
+    return r;
 }

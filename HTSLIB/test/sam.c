@@ -1,6 +1,6 @@
 /*  test/sam.c -- SAM/BAM/CRAM API test cases.
 
-    Copyright (C) 2014-2019 Genome Research Ltd.
+    Copyright (C) 2014-2020, 2022-2024 Genome Research Ltd.
 
     Author: John Marshall <jm18@sanger.ac.uk>
 
@@ -33,16 +33,17 @@ DEALINGS IN THE SOFTWARE.  */
 #include <math.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sys/types.h>
 
 // Suppress message for faidx_fetch_nseq(), which we're intentionally testing
-#include "htslib/hts_defs.h"
+#include "../htslib/hts_defs.h"
 #undef HTS_DEPRECATED
 #define HTS_DEPRECATED(message)
 
-#include "htslib/sam.h"
-#include "htslib/faidx.h"
-#include "htslib/khash.h"
-#include "htslib/hts_log.h"
+#include "../htslib/sam.h"
+#include "../htslib/faidx.h"
+#include "../htslib/khash.h"
+#include "../htslib/hts_log.h"
 
 KHASH_SET_INIT_STR(keep)
 typedef khash_t(keep) *keephash_t;
@@ -69,6 +70,11 @@ static void HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) fail(const char *fmt, ...)
     status = EXIT_FAILURE;
 }
 
+#define VERIFY(test, message) if (!(test)) { \
+    fail("%s: %s", __func__, (message)); \
+    goto cleanup; \
+}
+
 uint8_t *check_bam_aux_get(const bam1_t *aln, const char *tag, char type)
 {
     uint8_t *p = bam_aux_get(aln, tag);
@@ -79,6 +85,15 @@ uint8_t *check_bam_aux_get(const bam1_t *aln, const char *tag, char type)
     else fail("can't find %s field", tag);
 
     return NULL;
+}
+
+static void check_aux_count(const bam1_t *aln, int expected, const char *what)
+{
+    const uint8_t *itr;
+    int n = 0;
+    for (itr = bam_aux_first(aln); itr; itr = bam_aux_next(aln, itr)) n++;
+    if (n != expected)
+        fail("%s has %d aux fields, expected %d", what, n, expected);
 }
 
 static void check_int_B_array(bam1_t *aln, char *tag,
@@ -110,6 +125,7 @@ static void check_int_B_array(bam1_t *aln, char *tag,
 #define E  2.718281828459045
 #define HELLO "Hello, world!"
 #define NEW_HELLO "Yo, dude"
+#define NEW_HELLO2 "Bonjour, tout le monde"
 #define BEEF "DEADBEEF"
 
 #define str(x) #x
@@ -239,7 +255,7 @@ static int aux_fields1(void)
 ;
 
     // Canonical form of the alignment records above, as output by sam_format1()
-    static const char r1[] = "r1\t0\tone\t500\t20\t8M\t*\t0\t0\tATGCATGC\tqqqqqqqq\tXi:i:37\tXf:f:3.14159\tXd:d:2.71828\tXZ:Z:" NEW_HELLO "\tXH:H:" BEEF "\tXB:B:c,-2,0,2\tB0:B:i,-2147483648,-1,0,1,2147483647\tB1:B:I,0,1,2147483648,4294967295\tB2:B:s,-32768,-1,0,1,32767\tB3:B:S,0,1,32768,65535\tB4:B:c,-128,-1,0,1,127\tB5:B:C,0,1,127,255\tBf:B:f,-3.14159,2.71828\tZZ:i:1000000\tF2:f:9.8765\tY1:i:-2147483648\tY2:i:-2147483647\tY3:i:-1\tY4:i:0\tY5:i:1\tY6:i:2147483647\tY7:i:2147483648\tY8:i:4294967295\tN0:i:-1234\tN1:i:1234\tN2:i:-2\tN3:i:3\tF1:f:4.5678\tN4:B:S,65535,32768,1,0\tN5:i:4242";
+    static const char r1[] = "r1\t0\tone\t500\t20\t8M\t*\t0\t0\tATGCATGC\tqqqqqqqq\tXi:i:37\tXf:f:3.14159\tXd:d:2.71828\tXZ:Z:" NEW_HELLO "\tXH:H:" BEEF "\tXB:B:c,-2,0,2\tB0:B:i,-2147483648,-1,0,1,2147483647\tB1:B:I,0,1,2147483648,4294967295\tB2:B:s,-32768,-1,0,1,32767\tB3:B:S,0,1,32768,65535\tB4:B:c,-128,-1,0,1,127\tB5:B:C,0,1,127,255\tBf:B:f,-3.14159,2.71828\tZZ:i:1000000\tF2:f:9.8765\tY1:i:-2147483648\tY2:i:-2147483647\tY3:i:-1\tY4:i:0\tY5:i:1\tY6:i:2147483647\tY7:i:2147483648\tY8:i:4294967295\tN0:i:-1234\tN1:i:1234\tN2:i:-2\tN3:i:3\tF1:f:4.5678\tN4:B:S,65535,32768,1,0\tN5:i:4242\tZa:Z:" HELLO "\tZb:Z:" NEW_HELLO2;
     static const char r2[] = "r2\t141\t*\t0\t0\t*\t*\t0\t0\tATGC\tqqqq";
 
     samFile *in = sam_open(sam, "r");
@@ -270,6 +286,7 @@ static int aux_fields1(void)
     uint32_t uval = 1234;
     float f1 = 4.5678;
     float f2 = 9.8765;
+    const char *hose = "OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO";
 
     size_t nvals, i;
 
@@ -277,9 +294,29 @@ static int aux_fields1(void)
         if ((p = check_bam_aux_get(aln, "XA", 'A')) && bam_aux2A(p) != 'k')
             fail("XA field is '%c', expected 'k'", bam_aux2A(p));
 
+        check_aux_count(aln, 24, "Original record");
+
         bam_aux_del(aln,p);
         if (bam_aux_get(aln,"XA"))
             fail("XA field was not deleted");
+
+        check_aux_count(aln, 23, "Record post-XA-deletion");
+
+        p = bam_aux_get(aln, "Y2");
+        if (p == NULL || strncmp(bam_aux_tag(p), "Y2", 2) != 0 || bam_aux_type(p) != 'i')
+            fail("bam_aux_get() missed Y2 field");
+
+        p = bam_aux_next(aln, p);
+        if (p == NULL || strncmp(bam_aux_tag(p), "Y3", 2) != 0 || bam_aux_type(p) != 'c')
+            fail("bam_aux_next() missed Y3 field");
+
+        p = bam_aux_get(aln, "Y8");
+        if (p == NULL || strncmp(bam_aux_tag(p), "Y8", 2) != 0 || bam_aux_type(p) != 'I')
+            fail("bam_aux_get() missed Y8 field");
+
+        p = bam_aux_next(aln, p);
+        if (p != NULL || errno != ENOENT)
+            fail("bam_aux_next missed the end of fields");
 
         if ((p = check_bam_aux_get(aln, "Xi", 'C')) && bam_aux2i(p) != 37)
             fail("Xi field is %"PRId64", expected 37", bam_aux2i(p));
@@ -296,7 +333,20 @@ static int aux_fields1(void)
         bam_aux_update_str(aln,"XZ",strlen(NEW_HELLO)+1,NEW_HELLO);
         if ((p = check_bam_aux_get(aln, "XZ", 'Z')) && strcmp(bam_aux2Z(p), NEW_HELLO) != 0)
             fail("XZ field is \"%s\", expected \"%s\"", bam_aux2Z(p), NEW_HELLO);
+        if (!check_bam_aux_get(aln, "XH", 'H'))
+            fail("bam_aux_update_str(,,strlen(NEW_HELLO)+1,NEW_HELLO) corrupted XH tag");
 
+        bam_aux_update_str(aln,"XZ",strlen(NEW_HELLO2), NEW_HELLO2);
+        if ((p = check_bam_aux_get(aln, "XZ", 'Z')) && strcmp(bam_aux2Z(p), NEW_HELLO2) != 0)
+            fail("XZ field is \"%s\", expected \"%s\"", bam_aux2Z(p), NEW_HELLO2);
+        if (!check_bam_aux_get(aln, "XH", 'H'))
+            fail("bam_aux_update_str(,,strlen(NEW_HELLO2),NEW_HELLO2) corrupted XH tag");
+
+        bam_aux_update_str(aln,"XZ",-1,NEW_HELLO);
+        if ((p = check_bam_aux_get(aln, "XZ", 'Z')) && strcmp(bam_aux2Z(p), NEW_HELLO) != 0)
+            fail("XZ field is \"%s\", expected \"%s\"", bam_aux2Z(p), NEW_HELLO);
+        if (!check_bam_aux_get(aln, "XH", 'H'))
+            fail("bam_aux_update_str(,,-1,NEW_HELLO) corrupted XH tag");
 
         if ((p = check_bam_aux_get(aln, "XH", 'H')) && strcmp(bam_aux2Z(p), BEEF) != 0)
             fail("XH field is \"%s\", expected \"%s\"", bam_aux2Z(p), BEEF);
@@ -425,7 +475,7 @@ static int aux_fields1(void)
         // append a new array
         i = test_update_array(aln, "N4", 'c', NELE(n4v1), n4v1, "\0\0", 0, 0);
 
-        // Add a sentinal to check resizes work
+        // Add a sentinel to check resizes work
         if (i == 0) i = test_update_int(aln, "N5", 4242, 'S', "\0\0", 0, 0);
 
         // alter the array tag a few times
@@ -448,11 +498,39 @@ static int aux_fields1(void)
             i = test_update_array(aln, "N4", 'S', NELE(n4v7), n4v7,
                                   "N5", 4242, 'S');
 
+        // Append a couple of strings
+        // First add and remove some data so that failure to NUL-terminate will
+        // be spotted
+        bam_aux_update_str(aln,"oo",strlen(hose) + 1,hose);
+        if ((p = check_bam_aux_get(aln, "oo", 'Z')) && strcmp(bam_aux2Z(p), hose) != 0)
+            fail("oo field is \"%s\", expected \"%s\"", bam_aux2Z(p), hose);
+        if (p) bam_aux_del(aln, p);
+        if (bam_aux_get(aln, "oo"))
+            fail("oo field wasn't deleted correctly");
+
+        bam_aux_update_str(aln,"Za",strlen(HELLO),HELLO);
+        if ((p = check_bam_aux_get(aln, "Za", 'Z')) && strcmp(bam_aux2Z(p), HELLO) != 0)
+            fail("Za field is \"%s\", expected \"%s\"", bam_aux2Z(p), HELLO);
+
+        bam_aux_update_str(aln,"Zb",strlen(NEW_HELLO2)+1,NEW_HELLO2);
+        if ((p = check_bam_aux_get(aln, "Zb", 'Z')) && strcmp(bam_aux2Z(p), NEW_HELLO2) != 0)
+            fail("Zb field is \"%s\", expected \"%s\"", bam_aux2Z(p), NEW_HELLO2);
+
         if (sam_format1(header, aln, &ks) < 0)
             fail("can't format record");
 
         if (strcmp(ks.s, r1) != 0)
             fail("record formatted incorrectly: \"%s\"", ks.s);
+
+        // Test field removal APIs -- after the strcmp(..., r1) check so that
+        // can also check the formatting of the to-be-removed fields.
+
+        p = bam_aux_remove(aln, check_bam_aux_get(aln, "XH", 'H'));
+        if (bam_aux_get(aln, "XH"))
+            fail("XH field was not removed");
+        check_aux_count(aln, 31, "Record post-XH-removal");
+        if (strncmp(bam_aux_tag(p), "XB", 2) != 0 || bam_aux_type(p) != 'B')
+            fail("bam_aux_remove() missed XB field");
     }
     else fail("can't read record");
 
@@ -908,7 +986,8 @@ static void test_header_pg_lines(void) {
     hts_set_log_level(old_log_level);
     // End failing tests
 
-    if (strcmp(text, expected) != 0) {
+    text = sam_hdr_str(header);
+    if (!text || strcmp(text, expected) != 0) {
         fail("edited header does not match expected version");
         fprintf(stderr,
                 "---------- Expected:\n%s\n"
@@ -922,6 +1001,86 @@ static void test_header_pg_lines(void) {
     sam_hdr_destroy(header);
     header = NULL;
     if (in) sam_close(in);
+    return;
+}
+
+// Test handling of @PG PP loops
+static void test_header_pg_loops(void) {
+    static const char *header_texts[2] = {
+        // Loop to self
+        "data:,"
+        "@HD\tVN:1.5\n"
+        "@PG\tID:loop1\tPN:prog1\tPP:loop1\n",
+
+        // circuit
+        "data:,"
+        "@HD\tVN:1.5\n"
+        "@PG\tID:loop1\tPN:prog1\tPP:loop2\n"
+        "@PG\tID:loop2\tPN:prog2\tPP:loop1\n"
+    };
+
+    static const char *expected[2] = {
+        "@HD\tVN:1.5\n"
+        "@PG\tID:loop1\tPN:prog1\tPP:loop1\n"
+        "@PG\tID:new_prog\tPN:new_prog\tPP:loop1\n",
+
+        "@HD\tVN:1.5\n"
+        "@PG\tID:loop1\tPN:prog1\tPP:loop2\n"
+        "@PG\tID:loop2\tPN:prog2\tPP:loop1\n"
+        "@PG\tID:new_prog\tPN:new_prog\n"
+    };
+
+    int i, r;
+    samFile *in = NULL;
+    sam_hdr_t *header = NULL;
+    const char *text = NULL;
+    enum htsLogLevel old_log_level = hts_get_log_level();
+
+    // Silence header loop warning
+    hts_set_log_level(HTS_LOG_OFF);
+
+    for (i = 0; i < 2; i++) {
+        in = sam_open(header_texts[i], "r");
+        if (!in) {
+            fail("couldn't open file for PG loop test %d", i);
+            goto err;
+        }
+
+        header = sam_hdr_read(in);
+        if (!header) {
+            fail("reading header for PG loop test %d", i);
+            goto err;
+        }
+
+        r = sam_hdr_add_pg(header, "new_prog", NULL);
+        if (r != 0) {
+            fail("sam_hdr_add_pg new_prog for PG loop test %d", i);
+            goto err;
+        }
+
+        text = sam_hdr_str(header);
+        if (!text || strcmp(text, expected[i]) != 0) {
+            fail("edited header does not match expected version for PG loop test %d", i);
+            fprintf(stderr,
+                    "---------- Expected:\n%s\n"
+                    "++++++++++ Got:\n%s\n"
+                    "====================\n",
+                    expected[i], text);
+            goto err;
+        }
+        sam_hdr_destroy(header);
+        header = NULL;
+        if (in) sam_close(in);
+        in = NULL;
+    }
+    hts_set_log_level(old_log_level);
+    return;
+
+ err:
+    sam_hdr_destroy(header);
+    header = NULL;
+    if (in) sam_close(in);
+    hts_set_log_level(old_log_level);
     return;
 }
 
@@ -1249,16 +1408,16 @@ static void check_big_ref(int parse_header)
         "@HD\tVN:1.4\n"
         "@SQ\tSN:large#1\tLN:5000000000\n"
         "@SQ\tSN:small#1\tLN:100\n"
-        "@SQ\tSN:large#2\tLN:9223372034707292158\n"
+        "@SQ\tSN:large#2\tLN:4611686018427387904\n"
         "@SQ\tSN:small#2\tLN:1\n"
         "r1\t0\tlarge#1\t4999999000\t50\t8M\t*\t0\t0\tACGTACGT\tabcdefgh\n"
         "r2\t0\tsmall#1\t1\t50\t8M\t*\t0\t0\tACGTACGT\tabcdefgh\n"
-        "r3\t0\tlarge#2\t9223372034707292000\t50\t8M\t*\t0\t0\tACGTACGT\tabcdefgh\n"
-        "p1\t99\tlarge#2\t1\t50\t8M\t=\t9223372034707292150\t9223372034707292158\tACGTACGT\tabcdefgh\n"
-        "p1\t147\tlarge#2\t9223372034707292150\t50\t8M\t=\t1\t-9223372034707292158\tACGTACGT\tabcdefgh\n"
+        "r3\t0\tlarge#2\t4611686018427387000\t50\t8M\t*\t0\t0\tACGTACGT\tabcdefgh\n"
+        "p1\t99\tlarge#2\t1\t50\t8M\t=\t4611686018427387895\t4611686018427387903\tACGTACGT\tabcdefgh\n"
+        "p1\t147\tlarge#2\t4611686018427387895\t50\t8M\t=\t1\t-4611686018427387903\tACGTACGT\tabcdefgh\n"
         "r4\t0\tsmall#2\t2\t50\t8M\t*\t0\t0\tACGTACGT\tabcdefgh\n";
     const hts_pos_t expected_lengths[] = {
-        5000000000LL, 100LL, 9223372034707292158LL, 1LL
+        5000000000LL, 100LL, 4611686018427387904LL, 1LL
     };
     const int expected_tids[] = {
         0, 1, 2, 2, 2, 3
@@ -1267,11 +1426,11 @@ static void check_big_ref(int parse_header)
         -1, -1, -1, 2, 2, -1
     };
     const hts_pos_t expected_positions[] = {
-        4999999000LL - 1, 1LL - 1, 9223372034707292000LL - 1, 1LL - 1,
-        9223372034707292150LL - 1, 2LL - 1
+        4999999000LL - 1, 1LL - 1, 4611686018427387000LL - 1, 1LL - 1,
+        4611686018427387895LL - 1, 2LL - 1
     };
     const hts_pos_t expected_mpos[] = {
-        -1, -1, -1, 9223372034707292150LL - 1, 1LL - 1, -1
+        -1, -1, -1, 4611686018427387895LL - 1, 1LL - 1, -1
     };
     samFile *in = NULL, *out = NULL;
     sam_hdr_t *header = NULL, *dup_header = NULL;
@@ -1425,7 +1584,7 @@ static void faidx1(const char *filename)
 
     fin = fopen(filename, "rb");
     if (fin == NULL) fail("can't open %s", filename);
-    sprintf(tmpfilename, "%s.tmp", filename);
+    snprintf(tmpfilename, sizeof(tmpfilename), "%s.tmp", filename);
     fout = fopen(tmpfilename, "wb");
     if (fout == NULL) fail("can't create temporary %s", tmpfilename);
     while (fgets(line, sizeof line, fin)) {
@@ -1485,7 +1644,11 @@ static void test_text_file(const char *filename, int nexp)
     if (in) {
         kstring_t str = KS_INITIALIZE;
         int ret, n = 0;
-        while ((ret = hts_getline(in, '\n', &str)) >= 0) n++;
+        while ((ret = hts_getline(in, '\n', &str)) >= 0) {
+            size_t len = strlen(str.s);
+            n++;
+            if (ret != len) fail("hts_getline read length %d (expected %zu)", ret, len);
+        }
         if (ret != -1) fail("hts_getline got an error from %s", filename);
         if (n != nexp) fail("hts_getline read %d lines from %s (expected %d)", n, filename, nexp);
 
@@ -1615,6 +1778,37 @@ static int read_data_block(const char *in_name, samFile *fp_in,
     return ret;
 }
 
+static void test_parse_decimal1(long long exp, const char *str, size_t exp_consumed, int flags, const char *warning)
+{
+    if (warning) fprintf(stderr, "(Expect %s message for \"%s\")\n", warning, str);
+
+    long long val = hts_parse_decimal(str, NULL, flags);
+    if (val != exp) fail("hts_parse_decimal(\"%s\", NULL, %d) returned %lld, expected %lld", str, flags, val, exp);
+
+    char *end;
+    val = hts_parse_decimal(str, &end, flags);
+    if (val != exp) fail("hts_parse_decimal(\"%s\", ..., %d) returned %lld, expected %lld", str, flags, val, exp);
+    size_t consumed = end - str;
+    if (consumed != exp_consumed) fail("hts_parse_decimal(\"%s\", ..., %d) consumed %zu chars, expected %zu", str, flags, consumed, exp_consumed);
+}
+
+static void test_parse_decimal(void)
+{
+    test_parse_decimal1(37, "+37", 3, 0, NULL);
+    test_parse_decimal1(-1001, " \t -1,001x", 9, HTS_PARSE_THOUSANDS_SEP, "trailing 'x'");
+    test_parse_decimal1(LLONG_MAX, "+9223372036854775807", 20, 0, NULL);
+    test_parse_decimal1(LLONG_MIN, "-9,223,372,036,854,775,808", 26, HTS_PARSE_THOUSANDS_SEP, NULL);
+    test_parse_decimal1(1500, "1.5e3", 5, 0, NULL);
+    test_parse_decimal1(1500, "1.5e+3k", 6, 0, "trailing 'k'");
+    test_parse_decimal1(1500000000, "1.5G", 4, 0, NULL);
+    test_parse_decimal1(12345, "12.345k", 7, 0, NULL);
+    test_parse_decimal1(12345, "12.3456k", 8, 0, "dropped fraction");
+    test_parse_decimal1(0, "A", 0, 0, "invalid numeric");
+    test_parse_decimal1(0, "G", 0, 0, "invalid numeric");
+    test_parse_decimal1(0, " +/-", 0, 0, "invalid numeric");
+    test_parse_decimal1(0, " \t -.e+9999", 0, 0, "invalid numeric");
+}
+
 static void test_mempolicy(void)
 {
     size_t bufsz = MAX_RECS * REC_LENGTH, nrecs = 0, i;
@@ -1623,7 +1817,7 @@ static void test_mempolicy(void)
     const char *fname = "test/sam_alignment.tmp.sam";
     const char *bam_name = "test/sam_alignment.tmp.bam";
     const char *cram_name = "test/sam_alignment.tmp.cram";
-    const char *tag_text =
+    const char tag_text[] =
         "lengthy text ... lengthy text ... lengthy text ... lengthy text ... "
         "lengthy text ... lengthy text ... lengthy text ... lengthy text ... "
         "lengthy text ... lengthy text ... lengthy text ... lengthy text ... "
@@ -1803,6 +1997,334 @@ static void test_mempolicy(void)
     }
 }
 
+static void test_bam_set1_minimal(void)
+{
+    int r;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, -1, 0, 0xff, 0, NULL, -1, 0, 0, 0, NULL, NULL, 0);
+    // expected number of bytes written is qname: 4, cigar: 0, sequence: 0, qual: 0, aux: 0.
+    VERIFY(r == 4, "call to bam_set1() failed or did not write the correct number of bytes.");
+
+    VERIFY(bam->core.l_qname == 4, "l_qname should include terminating null and be padded to the nearest 32-bit boundary.");
+    VERIFY(bam->core.l_extranul == 2, "l_extranul not set correctly");
+    VERIFY(strcmp(bam_get_qname(bam), "*") == 0, "qname not set correctly.");
+
+    VERIFY(bam->core.pos == 0, "pos not set correctly.");
+    VERIFY(bam->core.tid == -1, "tid not set correctly.");
+    VERIFY(bam->core.bin == hts_reg2bin(0, 1, 14, 5), "bin not set correctly.");
+    VERIFY(bam->core.qual == 0xff, "mapq not set correctly.");
+    VERIFY(bam->core.flag == BAM_FUNMAP, "flag not set correctly.");
+    VERIFY(bam->core.n_cigar == 0, "n_cigar not set correctly.");
+    VERIFY(bam->core.mtid == -1, "mtid not set correctly.");
+    VERIFY(bam->core.mpos == 0, "mpos not set correctly.");
+    VERIFY(bam->core.isize == 0, "isize not set correctly.");
+    VERIFY(bam->core.l_qseq == 0, "l_seq not set correctly.");
+    VERIFY(bam_get_l_aux(bam) == 0, "l_aux not set correctly.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_full(void)
+{
+    const char *qname = "!??AAA~~~~";
+    const uint32_t cigar[] = { 6 << BAM_CIGAR_SHIFT | BAM_CMATCH, 2 << BAM_CIGAR_SHIFT | BAM_CINS, 2 << BAM_CIGAR_SHIFT | BAM_CMATCH };
+    const char *seq = "TGGACTACGA";
+    const char *qual = "DBBBB+=7=0";
+
+    int r, i;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    r = bam_set1(bam, strlen(qname), qname,
+                 BAM_FREVERSE, 1, 1000, 42,
+                 sizeof(cigar) / 4, cigar, 2, 2000, 3000,
+                 strlen(seq), seq, qual, 64);
+    // expected number of bytes written is qname: 12, cigar: 12, sequence: 5, qual: 10, aux: 0.
+    VERIFY(r == 39, "call to bam_set1() failed or did not write the correct number of bytes.");
+
+    VERIFY(bam->core.l_qname == 12, "l_qname should include terminating null and be padded to the nearest 32-bit boundary.");
+    VERIFY(bam->core.l_extranul == 1, "l_extranul not set correctly");
+    VERIFY(strcmp(bam_get_qname(bam), qname) == 0, "qname not set correctly.");
+
+    VERIFY(bam->core.n_cigar == sizeof(cigar) / 4, "n_cigar not set correctly.");
+    VERIFY(memcmp(bam_get_cigar(bam), cigar, sizeof(cigar)) == 0, "cigar not set correctly.");
+
+    VERIFY(bam->core.l_qseq == strlen(seq), "l_seq not set correctly.");
+    for (i = 0; i < strlen(seq); i++) {
+        VERIFY(bam_seqi(bam_get_seq(bam), i) == seq_nt16_table[(uint8_t)seq[i]], "seq not set correctly.");
+    }
+    VERIFY(memcmp(bam_get_qual(bam), qual, strlen(seq)) == 0, "qual not set correctly.");
+
+    VERIFY(bam->core.pos == 1000, "pos not set correctly.");
+    VERIFY(bam->core.tid == 1, "tid not set correctly.");
+    VERIFY(bam->core.bin == hts_reg2bin(1000, 1010, 14, 5), "bin not set correctly.");
+    VERIFY(bam->core.qual == 42, "mapq not set correctly.");
+    VERIFY(bam->core.flag == BAM_FREVERSE, "flag not set correctly.");
+    VERIFY(bam->core.mtid == 2, "mtid not set correctly.");
+    VERIFY(bam->core.mpos == 2000, "mpos not set correctly.");
+    VERIFY(bam->core.isize == 3000, "isize not set correctly.");
+    VERIFY(bam_get_l_aux(bam) == 0, "l_aux not set correctly.");
+    VERIFY(bam->m_data - bam->l_data >= 64, "not enough memory allocated for aux data.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_even_and_odd_seq_len(void)
+{
+    const char *seq_even = "TGGACTACGA";
+    const char *seq_odd  = "TGGACTACGAC";
+
+    int r, i;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, 0, 0, 0, 0, NULL, 0, 0, 0,
+                 strlen(seq_even), seq_even, NULL, 0);
+    VERIFY(r >= 0, "call to bam_set1() failed.");
+    VERIFY(bam->core.l_qseq == strlen(seq_even), "l_seq not set correctly.");
+    for (i = 0; i < strlen(seq_even); i++) {
+        VERIFY(bam_seqi(bam_get_seq(bam), i) == seq_nt16_table[(uint8_t)seq_even[i]], "seq not set correctly.");
+    }
+
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, 0, 0, 0, 0, NULL, 0, 0, 0,
+                 strlen(seq_odd), seq_odd, NULL, 0);
+    VERIFY(r >= 0, "call to bam_set1() failed.");
+    VERIFY(bam->core.l_qseq == strlen(seq_odd), "l_seq not set correctly.");
+    for (i = 0; i < strlen(seq_odd); i++) {
+        VERIFY(bam_seqi(bam_get_seq(bam), i) == seq_nt16_table[(uint8_t)seq_odd[i]], "seq not set correctly.");
+    }
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_with_seq_but_no_qual(void)
+{
+    const char *seq = "TGGACTACGA";
+
+    int r, i;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    r = bam_set1(bam, 0, NULL,
+                 BAM_FUNMAP, 0, 0, 0,
+                 0, NULL, 0, 0, 0,
+                 strlen(seq), seq, NULL, 0);
+    VERIFY(r >= 0, "call to bam_set1() failed.");
+    VERIFY(bam->core.l_qseq == strlen(seq), "l_seq not set correctly.");
+    for (i = 0; i < strlen(seq); i++) {
+        VERIFY(bam_seqi(bam_get_seq(bam), i) == seq_nt16_table[(uint8_t)seq[i]], "seq not set correctly.");
+        VERIFY(bam_get_qual(bam)[i] == 0xff, "qual not set correctly");
+    }
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_validate_qname(void)
+{
+    int r;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    // qname too long
+    const char too_long[255] = { 'A' };
+    r = bam_set1(bam, sizeof(too_long), too_long, BAM_FUNMAP, -1, 0, 0xff, 0, NULL, -1, 0, 0, 0, NULL, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_validate_seq(void)
+{
+    int r;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    // seq too long
+    const char *sequence = "C";
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, -1, 0, 0xff, 0, NULL, -1, 0, 0, (size_t)INT32_MAX + 1, sequence, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_validate_cigar(void)
+{
+    const uint32_t cigar[] = { 20 << BAM_CIGAR_SHIFT | BAM_CMATCH };
+    const char *seq = "TGGACTACGA";
+
+    int r;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    // mapped query must have a CIGAR
+    r = bam_set1(bam, 0, NULL, 0, -1, 0, 0xff, 0, NULL, -1, 0, 0, strlen(seq), seq, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+    // pos + ref len from CIGAR should be <= HTS_POS_MAX
+    r = bam_set1(bam, 0, NULL, 0, -1, HTS_POS_MAX - 10, 0xff, sizeof(cigar) / 4, cigar, -1, 0, 0, 0, NULL, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+    // query len from CIGAR should match the sequence length
+    r = bam_set1(bam, 0, NULL, 0, -1, 0, 0xff, sizeof(cigar) / 4, cigar, -1, 0, 0, strlen(seq), seq, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_validate_size_limits(void)
+{
+    const uint32_t cigar[] = { 20 << BAM_CIGAR_SHIFT | BAM_CMATCH };
+    const char *seq = "TGGACTACGA";
+
+    int r;
+    bam1_t *bam = NULL;
+    bam = bam_init1();
+    VERIFY(bam != NULL, "failed to initialize BAM struct.");
+
+    // very long sequence. each base counts for 1/2 byte of sequence data and
+    // 1 byte of sequence quality data. the sum of all components may not exceed
+    // INT32_MAX, which is the maximum possible value that can be stored in l_data.
+    // In this case the 4 bytes of qname will cause it to overflow.
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, -1, 0, 0xff, 0, NULL, -1, 0, 0, 2 * (size_t)INT32_MAX / 3, seq, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+    // very long CIGAR
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, -1, 0, 0xff, (size_t)INT32_MAX / 4, cigar, -1, 0, 0, 0, NULL, NULL, 0);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+    // very long aux
+    r = bam_set1(bam, 0, NULL, BAM_FUNMAP, -1, 0, 0xff, 0, NULL, -1, 0, 0, 0, NULL, NULL, INT32_MAX);
+    VERIFY(r < 0, "call to bam_set1() should have failed.");
+    VERIFY(errno == EINVAL, "errno should be set.");
+
+cleanup:
+    if (bam != NULL) bam_destroy1(bam);
+}
+
+static void test_bam_set1_write_and_read_back(void)
+{
+    const char *qname = "q1";
+    const uint32_t cigar[] = { 6 << BAM_CIGAR_SHIFT | BAM_CMATCH, 2 << BAM_CIGAR_SHIFT | BAM_CINS, 2 << BAM_CIGAR_SHIFT | BAM_CMATCH };
+    const char *seq = "TGGACTACGA";
+    const char *qual = "DBBBB+=7=0";
+    const char *temp_fname = "test/test_bam_set1_write_and_read_back.tmp.bam";
+
+    int r;
+    htsFile *writer = NULL, *reader = NULL;
+    sam_hdr_t *w_header = NULL, *r_header = NULL;
+    bam1_t *w_bam = NULL, *r_bam = NULL;
+    kstring_t ks = KS_INITIALIZE;
+
+    // open file for writing
+    writer = hts_open(temp_fname, "wb");
+    VERIFY(writer != NULL, "failed to open bam file for writing.");
+
+    // write header
+    w_header = bam_hdr_init();
+    VERIFY(w_header != NULL, "failed to initialize bam header.");
+    r = sam_hdr_add_line(w_header, "SQ", "SN", "t1", "LN", "5000", NULL);
+    VERIFY(r == 0, "failed to add SQ header line.");
+    r = sam_hdr_write(writer, w_header);
+    VERIFY(r == 0, "failed to write bam header.");
+
+    // write alignments
+    w_bam = bam_init1();
+    VERIFY(w_bam != NULL, "failed to initialize BAM struct.");
+    r = bam_set1(w_bam, strlen(qname), qname,
+                 BAM_FPAIRED | BAM_FREVERSE, 0, 1000, 42,
+                 sizeof(cigar) / 4, cigar, 0, 2000, 3000,
+                 strlen(seq), seq, qual, 64);
+    VERIFY(r >= 0, "call to bam_set1() failed.");
+    r = sam_write1(writer, w_header, w_bam);
+    VERIFY(r >= 0, "failed to write alignment.");
+    bam_destroy1(w_bam);
+
+    // close file
+    r = hts_close(writer);
+    VERIFY(r == 0, "failed to close bam file for writing.");
+    sam_hdr_destroy(w_header);
+
+    // open file for reading
+    reader = hts_open(temp_fname, "rb");
+    VERIFY(reader != NULL, "failed to open bam file for reading.");
+
+    // read header
+    r_header = sam_hdr_read(reader);
+    VERIFY(r_header != NULL, "failed to read bam header.");
+    r = sam_hdr_find_tag_id(r_header, "SQ", NULL, NULL, "SN", &ks);
+    VERIFY(r == 0, "failed to read SQ/SN value");
+    VERIFY(strcmp(ks_c_str(&ks), "t1") == 0, "expected reference sequence name in the header == 't1'");
+    VERIFY(r_header->n_targets == 1, "expected number of reference sequences == 1");
+    VERIFY(strcmp(r_header->target_name[0], "t1") == 0, "expected reference sequence name == 't1'");
+    VERIFY(r_header->target_len[0] == 5000, "expected reference sequence length == 5000");
+
+    // read alignments
+    r_bam = bam_init1();
+    VERIFY(r_bam != NULL, "failed to initialize BAM struct.");
+    r = sam_read1(reader, r_header, r_bam);
+    VERIFY(r >= 0, "failed to read alignment.");
+    VERIFY(strcmp(bam_get_qname(r_bam), qname) == 0, "qname does not match.");
+    VERIFY(r_bam->core.n_cigar == sizeof(cigar) / 4, "cigar length does not match.");
+    VERIFY(memcmp(bam_get_cigar(r_bam), cigar, sizeof(cigar)) == 0, "cigar data does not match.");
+    VERIFY(r_bam->core.l_qseq == strlen(seq), "sequence length does not match.");
+
+    r = sam_read1(reader, r_header, r_bam);
+    VERIFY(r < 0, "expected no more alignments.");
+    bam_destroy1(r_bam);
+
+    // close file
+    r = hts_close(reader);
+    VERIFY(r == 0, "failed to close bam file for reading.");
+    sam_hdr_destroy(r_header);
+
+cleanup:
+    ks_free(&ks);
+}
+
+static void test_cigar_api(void)
+{
+    uint32_t *buf = NULL;
+    char *cig = "*";
+    char *end;
+    size_t m = 0;
+    int n;
+    n = sam_parse_cigar(cig, &end, &buf, &m);
+    VERIFY(n == 0 && m == 0 && (end-cig) == 1, "failed to parse undefined CIGAR");
+    cig = "2M3X1I10M5D";
+    n = sam_parse_cigar(cig, &end, &buf, &m);
+    VERIFY(n == 5 && m > 0 && (end-cig) == 11, "failed to parse CIGAR string: 2M3X1I10M5D");
+    n = sam_parse_cigar("722M15D187217376188323783284M67I", NULL, &buf, &m);
+    VERIFY(n == -1, "failed to flag CIGAR string with long op length: 722M15D187217376188323783284M67I");
+    n = sam_parse_cigar("53I722MD8X", NULL, &buf, &m);
+    VERIFY(n == -1, "failed to flag CIGAR string with no op length: 53I722MD8X");
+
+cleanup:
+    free(buf);
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -1814,6 +2336,7 @@ int main(int argc, char **argv)
     samrecord_layout();
     use_header_api();
     test_header_pg_lines();
+    test_header_pg_loops();
     test_header_updates();
     test_header_remove_lines();
     test_header_ref_altnames();
@@ -1821,14 +2344,27 @@ int main(int argc, char **argv)
     test_text_file("test/emptyfile", 0);
     test_text_file("test/xx#pair.sam", 7);
     test_text_file("test/xx.fa", 7);
-    test_text_file("test/fastqs.fq", 500);
+    test_text_file("test/faidx/fastqs.fq", 500);
     check_enum1();
     check_cigar_tab();
     check_big_ref(0);
     check_big_ref(1);
+    test_parse_decimal();
     test_mempolicy();
     set_qname();
     for (i = 1; i < argc; i++) faidx1(argv[i]);
+
+    hts_set_log_level(HTS_LOG_OFF);
+    test_bam_set1_minimal();
+    test_bam_set1_full();
+    test_bam_set1_even_and_odd_seq_len();
+    test_bam_set1_with_seq_but_no_qual();
+    test_bam_set1_validate_qname();
+    test_bam_set1_validate_seq();
+    test_bam_set1_validate_cigar();
+    test_bam_set1_validate_size_limits();
+    test_bam_set1_write_and_read_back();
+    test_cigar_api();
 
     return status;
 }

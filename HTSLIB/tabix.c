@@ -1,7 +1,7 @@
 /*  tabix.c -- Generic indexer for TAB-delimited genome position files.
 
     Copyright (C) 2009-2011 Broad Institute.
-    Copyright (C) 2010-2012, 2014-2020 Genome Research Ltd.
+    Copyright (C) 2010-2012, 2014-2020, 2024, 2026 Genome Research Ltd.
 
     Author: Heng Li <lh3@sanger.ac.uk>
 
@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.  */
 
 #include <config.h>
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -40,18 +41,25 @@ DEALINGS IN THE SOFTWARE.  */
 #include "htslib/kseq.h"
 #include "htslib/bgzf.h"
 #include "htslib/hts.h"
+#include "htslib/hts_alloc.h"
 #include "htslib/regidx.h"
 #include "htslib/hts_defs.h"
 #include "htslib/hts_log.h"
+#include "htslib/thread_pool.h"
+
+//for easy coding
+#define RELEASE_TPOOL(X) { hts_tpool *ptr = (hts_tpool*)(X); if (ptr) { hts_tpool_destroy(ptr); } }
+#define bam_index_build3(fn, min_shift, nthreads) (sam_index_build3((fn), NULL, (min_shift), (nthreads)))
 
 typedef struct
 {
     char *regions_fname, *targets_fname;
-    int print_header, header_only;
+    int print_header, header_only, cache_megs, download_index, separate_regs, threads, is_multi;
 }
 args_t;
 
-HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) static void error(const char *format, ...)
+static void HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) HTS_NORETURN
+error(const char *format, ...)
 {
     va_list ap;
     fflush(stdout);
@@ -62,7 +70,8 @@ HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) static void error(const char *format, ...)
     exit(EXIT_FAILURE);
 }
 
-HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) static void error_errno(const char *format, ...)
+static void HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) HTS_NORETURN
+error_errno(const char *format, ...)
 {
     va_list ap;
     int eno = errno;
@@ -89,6 +98,7 @@ HTS_FORMAT(HTS_PRINTF_FMT, 1, 2) static void error_errno(const char *format, ...
 #define IS_BCF  (1<<4)
 #define IS_BAM  (1<<5)
 #define IS_CRAM (1<<6)
+#define IS_GAF  (1<<7)
 #define IS_TXT  (IS_GFF|IS_BED|IS_SAM|IS_VCF)
 
 int file_type(const char *fname)
@@ -101,6 +111,7 @@ int file_type(const char *fname)
     else if (l>=4 && strcasecmp(fname+l-4, ".bcf") == 0) return IS_BCF;
     else if (l>=4 && strcasecmp(fname+l-4, ".bam") == 0) return IS_BAM;
     else if (l>=4 && strcasecmp(fname+l-5, ".cram") == 0) return IS_CRAM;
+    else if (l>=7 && strcasecmp(fname+l-7, ".gaf.gz") == 0) return IS_GAF;
 
     htsFile *fp = hts_open(fname,"r");
     if (!fp) {
@@ -144,7 +155,7 @@ static char **parse_regions(char *regions_fname, char **argv, int argc, int *nre
         }
 
         (*nregs) += regidx_nregs(idx);
-        regs = (char**) malloc(sizeof(char*)*(*nregs));
+        regs = hts_malloc_p(sizeof(char*), *nregs);
         if (!regs) error_errno(NULL);
 
         int nseq;
@@ -174,7 +185,7 @@ static char **parse_regions(char *regions_fname, char **argv, int argc, int *nre
     {
         if ( argc )
         {
-            regs = (char**) malloc(sizeof(char*)*argc);
+            regs = hts_malloc_p(sizeof(char*), argc);
             if (!regs) error_errno(NULL);
         }
         else
@@ -193,70 +204,132 @@ static char **parse_regions(char *regions_fname, char **argv, int argc, int *nre
     }
     return regs;
 }
-static int query_regions(args_t *args, char *fname, char **regs, int nregs, int download)
+static int query_regions(args_t *args, tbx_conf_t *conf, char *fname, char **regs, int nregs)
 {
     int i;
+    htsThreadPool tpool = {NULL, 0};
     htsFile *fp = hts_open(fname,"r");
     if ( !fp ) error_errno("Could not open \"%s\"", fname);
     enum htsExactFormat format = hts_get_format(fp)->format;
+    if (args->cache_megs)
+        hts_set_cache_size(fp, args->cache_megs * 1048576);
+
+    //set threads if needed, errors are logged and ignored
+    if (args->threads >= 1) {
+        if (!(tpool.pool = hts_tpool_init(args->threads))) {
+            hts_log_info("Could not initialize thread pool!");
+        }
+        if (hts_set_thread_pool(fp, &tpool) < 0) {
+            hts_log_info("Could not set thread pool!");
+        }
+    }
 
     regidx_t *reg_idx = NULL;
     if ( args->targets_fname )
     {
         reg_idx = regidx_init(args->targets_fname, NULL, NULL, 0, NULL);
-        if (!reg_idx)
+        if (!reg_idx) {
+            RELEASE_TPOOL(tpool.pool);
             error_errno("Could not build region list for \"%s\"",
                         args->targets_fname);
+        }
     }
 
     if ( format == bcf )
     {
         htsFile *out = hts_open("-","w");
-        if ( !out ) error_errno("Could not open stdout");
-        hts_idx_t *idx = bcf_index_load3(fname, NULL, download ? HTS_IDX_SAVE_REMOTE : 0);
-        if ( !idx ) error_errno("Could not load .csi index of \"%s\"", fname);
+        if ( !out ) {
+            RELEASE_TPOOL(tpool.pool);
+            error_errno("Could not open stdout");
+        }
+        hts_idx_t *idx = bcf_index_load3(fname, NULL, args->download_index ? HTS_IDX_SAVE_REMOTE : 0);
+        if ( !idx ) {
+            RELEASE_TPOOL(tpool.pool);
+            error_errno("Could not load .csi index of \"%s\"", fname);
+        }
 
         bcf_hdr_t *hdr = bcf_hdr_read(fp);
-        if ( !hdr ) error_errno("Could not read the header from \"%s\"", fname);
+        if ( !hdr ) {
+            RELEASE_TPOOL(tpool.pool);
+            error_errno("Could not read the header from \"%s\"", fname);
+        }
 
         if ( args->print_header ) {
-            if ( bcf_hdr_write(out,hdr)!=0 )
+            if ( bcf_hdr_write(out,hdr)!=0 ) {
+                RELEASE_TPOOL(tpool.pool);
                 error_errno("Failed to write to stdout");
+            }
         }
         if ( !args->header_only )
         {
             assert(regs != NULL);
+            hts_itr_t *itr = NULL;
             bcf1_t *rec = bcf_init();
-            if (!rec) error_errno(NULL);
-            for (i=0; i<nregs; i++)
+            int num_itr = nregs;
+
+            if (!rec) {
+                RELEASE_TPOOL(tpool.pool);
+                error_errno(NULL);
+            }
+
+            if (args->is_multi) {
+                itr = bcf_itr_regarray(idx, hdr, regs, nregs);
+                num_itr = 1; // Only need to run the loop below once
+            }
+
+            for (i=0; i<num_itr; i++)
             {
-                int ret;
-                hts_itr_t *itr = bcf_itr_querys(idx,hdr,regs[i]);
+                int ret, found = 0;
+                if (!args->is_multi) {
+                    itr = bcf_itr_querys(idx,hdr,regs[i]);
+                }
                 if (!itr) continue;
                 while ((ret = bcf_itr_next(fp, itr, rec)) >=0 )
                 {
-                    if ( reg_idx && !regidx_overlap(reg_idx, bcf_seqname(hdr,rec),rec->pos,rec->pos+rec->rlen-1, NULL) ) continue;
+                    if ( reg_idx )
+                    {
+                        const char *chr = bcf_seqname(hdr,rec);
+                        if (!chr) {
+                            RELEASE_TPOOL(tpool.pool);
+                            error("Bad BCF record in \"%s\" : "
+                                  "Invalid CONTIG id %d\n",
+                                  fname, rec->rid);
+                        }
+                        if ( !regidx_overlap(reg_idx,chr,rec->pos,rec->pos+rec->rlen-1, NULL) ) continue;
+                    }
+                    if (!found) {
+                        if (args->separate_regs) printf("%c%s\n", conf->meta_char, regs[i]);
+                        found = 1;
+                    }
                     if ( bcf_write(out,hdr,rec)!=0 ) {
+                        RELEASE_TPOOL(tpool.pool);
                         error_errno("Failed to write to stdout");
                     }
                 }
+
                 if (ret < -1) {
+                    RELEASE_TPOOL(tpool.pool);
                     error_errno("Reading \"%s\" failed", fname);
                 }
-                tbx_itr_destroy(itr);
+                bcf_itr_destroy(itr);
             }
             bcf_destroy(rec);
         }
-        if ( hts_close(out) )
+        if ( hts_close(out) ) {
+            RELEASE_TPOOL(tpool.pool);
             error_errno("hts_close returned non-zero status for stdout");
+        }
 
         bcf_hdr_destroy(hdr);
         hts_idx_destroy(idx);
     }
     else if ( format==vcf || format==sam || format==bed || format==text_format || format==unknown_format )
     {
-        tbx_t *tbx = tbx_index_load3(fname, NULL, download ? HTS_IDX_SAVE_REMOTE : 0);
-        if ( !tbx ) error_errno("Could not load .tbi/.csi index of %s", fname);
+        tbx_t *tbx = tbx_index_load3(fname, NULL, args->download_index ? HTS_IDX_SAVE_REMOTE : 0);
+        if ( !tbx ) {
+            RELEASE_TPOOL(tpool.pool);
+            error_errno("Could not load .tbi/.csi index of %s", fname);
+        }
         kstring_t str = {0,0,0};
         if ( args->print_header )
         {
@@ -264,31 +337,59 @@ static int query_regions(args_t *args, char *fname, char **regs, int nregs, int 
             while ((ret = hts_getline(fp, KS_SEP_LINE, &str)) >= 0)
             {
                 if ( !str.l || str.s[0]!=tbx->conf.meta_char ) break;
-                if (puts(str.s) < 0)
+                if (puts(str.s) < 0) {
+                    RELEASE_TPOOL(tpool.pool);
                     error_errno("Error writing to stdout");
+                }
             }
-            if (ret < -1) error_errno("Reading \"%s\" failed", fname);
+            if (ret < -1) {
+                RELEASE_TPOOL(tpool.pool);
+                error_errno("Reading \"%s\" failed", fname);
+            }
         }
         if ( !args->header_only )
         {
             int nseq;
             const char **seq = NULL;
+            hts_itr_t *itr = NULL;
+            int num_itr = nregs;
+
             if ( reg_idx ) {
                 seq = tbx_seqnames(tbx, &nseq);
-                if (!seq) error_errno("Failed to get sequence names list");
+                if (!seq) {
+                    RELEASE_TPOOL(tpool.pool);
+                    error_errno("Failed to get sequence names list");
+                }
             }
-            for (i=0; i<nregs; i++)
+
+            if (args->is_multi) {
+                itr = tbx_itr_regarray(tbx, regs, nregs);
+                num_itr = 1; // Only need to run the loop below once
+            }
+
+            for (i=0; i<num_itr; i++)
             {
-                int ret;
-                hts_itr_t *itr = tbx_itr_querys(tbx, regs[i]);
+                int ret, found = 0;
+                if (!args->is_multi) {
+                    itr = tbx_itr_querys(tbx, regs[i]);
+                }
                 if ( !itr ) continue;
                 while ((ret = tbx_itr_next(fp, tbx, itr, &str)) >= 0)
                 {
                     if ( reg_idx && !regidx_overlap(reg_idx,seq[itr->curr_tid],itr->curr_beg,itr->curr_end-1, NULL) ) continue;
-                    if (puts(str.s) < 0)
+                    if (!found) {
+                        if (args->separate_regs) printf("%c%s\n", conf->meta_char, regs[i]);
+                        found = 1;
+                    }
+                    if (puts(str.s) < 0) {
+                        RELEASE_TPOOL(tpool.pool);
                         error_errno("Failed to write to stdout");
+                    }
                 }
-                if (ret < -1) error_errno("Reading \"%s\" failed", fname);
+                if (ret < -1) {
+                    RELEASE_TPOOL(tpool.pool);
+                    error_errno("Reading \"%s\" failed", fname);
+                }
                 tbx_itr_destroy(itr);
             }
             free(seq);
@@ -296,15 +397,20 @@ static int query_regions(args_t *args, char *fname, char **regs, int nregs, int 
         free(str.s);
         tbx_destroy(tbx);
     }
-    else if ( format==bam )
+    else if ( format==bam ) {
+        RELEASE_TPOOL(tpool.pool);
         error("Please use \"samtools view\" for querying BAM files.\n");
+    }
 
     if ( reg_idx ) regidx_destroy(reg_idx);
-    if ( hts_close(fp) )
+    if ( hts_close(fp) ) {
+        RELEASE_TPOOL(tpool.pool);
         error_errno("hts_close returned non-zero status: %s", fname);
+    }
 
     for (i=0; i<nregs; i++) free(regs[i]);
     free(regs);
+    RELEASE_TPOOL(tpool.pool);
     return 0;
 }
 static int query_chroms(char *fname, int download)
@@ -348,12 +454,28 @@ static int query_chroms(char *fname, int download)
     return 0;
 }
 
-int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *conf)
+int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *conf, int threads)
 {
+    hts_tpool *tpool = NULL;
+    if (threads >= 1) {
+        if (!(tpool = hts_tpool_init(threads))) {
+            hts_log_info("Could not initialize thread pool!");
+        }
+    }
     if ( ftype & IS_TXT || !ftype )
     {
         BGZF *fp = bgzf_open(fname,"r");
-        if ( !fp || bgzf_read_block(fp) != 0 || !fp->block_length ) return -1;
+        if (!fp) {
+            RELEASE_TPOOL(tpool);
+            return -1;
+        }
+        if (bgzf_thread_pool(fp, tpool, 0) < 0) {
+            hts_log_info("Could not set thread pool!");
+        }
+        if (bgzf_read_block(fp) != 0 || !fp->block_length ) {
+            RELEASE_TPOOL(tpool);
+            return -1;
+        }
 
         char *buffer = fp->uncompressed_block;
         int skip_until = 0;
@@ -369,7 +491,10 @@ int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *
                     skip_until++;
                     if ( skip_until>=fp->block_length )
                     {
-                        if ( bgzf_read_block(fp) != 0 || !fp->block_length ) error("FIXME: No body in the file: %s\n", fname);
+                        if ( bgzf_read_block(fp) != 0 || !fp->block_length ) {
+                            RELEASE_TPOOL(tpool);
+                            error("FIXME: No body in the file: %s\n", fname);
+                        }
                         skip_until = 0;
                     }
                     // The header has finished
@@ -378,7 +503,10 @@ int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *
                 skip_until++;
                 if ( skip_until>=fp->block_length )
                 {
-                    if (bgzf_read_block(fp) != 0 || !fp->block_length) error("FIXME: No body in the file: %s\n", fname);
+                    if (bgzf_read_block(fp) != 0 || !fp->block_length) {
+                        RELEASE_TPOOL(tpool);
+                        error("FIXME: No body in the file: %s\n", fname);
+                    }
                     skip_until = 0;
                 }
             }
@@ -386,31 +514,55 @@ int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *
 
         // Output the new header
         FILE *hdr  = fopen(header,"r");
-        if ( !hdr ) error("%s: %s", header,strerror(errno));
+        if ( !hdr ) {
+            RELEASE_TPOOL(tpool);
+            error("%s: %s", header,strerror(errno));
+        }
         const size_t page_size = 32768;
         char *buf = malloc(page_size);
         BGZF *bgzf_out = bgzf_open("-", "w");
         ssize_t nread;
 
-        if (!buf) error("%s\n", strerror(errno));
-        if (!bgzf_out)
+        if (!buf) {
+            RELEASE_TPOOL(tpool);
+            error("%s\n", strerror(errno));
+        }
+        if (!bgzf_out) {
+            RELEASE_TPOOL(tpool);
             error_errno("Couldn't open output stream");
+        }
+        if (bgzf_thread_pool(bgzf_out, tpool, 0) < 0) {
+            hts_log_info("Could not set thread pool to output file!");
+        }
         while ( (nread=fread(buf,1,page_size-1,hdr))>0 )
         {
             if ( nread<page_size-1 && buf[nread-1]!='\n' ) buf[nread++] = '\n';
-            if (bgzf_write(bgzf_out, buf, nread) < 0)
+            if (bgzf_write(bgzf_out, buf, nread) < 0) {
+                RELEASE_TPOOL(tpool);
                 error_errno("Write error %d", bgzf_out->errcode);
+            }
         }
-        if ( ferror(hdr) ) error_errno("Failed to read \"%s\"", header);
-        if ( fclose(hdr) ) error_errno("Closing \"%s\" failed", header);
+        if ( ferror(hdr) ) {
+            RELEASE_TPOOL(tpool);
+            error_errno("Failed to read \"%s\"", header);
+        }
+        if ( fclose(hdr) ) {
+            RELEASE_TPOOL(tpool);
+            error_errno("Closing \"%s\" failed", header);
+        }
 
-        // Output all remainig data read with the header block
+        // Output all remaining data read with the header block
         if ( fp->block_length - skip_until > 0 )
         {
-            if (bgzf_write(bgzf_out, buffer+skip_until, fp->block_length-skip_until) < 0) error_errno("Write error %d",fp->errcode);
+            if (bgzf_write(bgzf_out, buffer+skip_until, fp->block_length-skip_until) < 0) {
+                RELEASE_TPOOL(tpool);
+                error_errno("Write error %d",fp->errcode);
+            }
         }
-        if (bgzf_flush(bgzf_out) < 0)
+        if (bgzf_flush(bgzf_out) < 0) {
+            RELEASE_TPOOL(tpool);
             error_errno("Write error %d", bgzf_out->errcode);
+        }
 
         while (1)
         {
@@ -418,17 +570,30 @@ int reheader_file(const char *fname, const char *header, int ftype, tbx_conf_t *
             if ( nread<=0 ) break;
 
             int count = bgzf_raw_write(bgzf_out, buf, nread);
-            if (count != nread) error_errno("Write failed, wrote %d instead of %d bytes", count,(int)nread);
+            if (count != nread) {
+                RELEASE_TPOOL(tpool);
+                error_errno("Write failed, wrote %d instead of %d bytes", count,(int)nread);
+            }
         }
-        if (nread < 0) error_errno("Error reading \"%s\"", fname);
-        if (bgzf_close(bgzf_out) < 0)
-            error_errno("Error %d closing output", bgzf_out->errcode);
-        if (bgzf_close(fp) < 0)
-            error_errno("Error %d closing \"%s\"", bgzf_out->errcode, fname);
+        if (nread < 0) {
+            RELEASE_TPOOL(tpool);
+            error_errno("Error reading \"%s\"", fname);
+        }
+        if (bgzf_close(bgzf_out) < 0) {
+            RELEASE_TPOOL(tpool);
+            error_errno("Error closing output");
+        }
+        if (bgzf_close(fp) < 0) {
+            RELEASE_TPOOL(tpool);
+            error_errno("Error closing \"%s\"", fname);
+        }
         free(buf);
     }
-    else
+    else {
+        RELEASE_TPOOL(tpool);
         error("todo: reheader BCF, BAM\n");  // BCF is difficult, records contain pointers to the header.
+    }
+    RELEASE_TPOOL(tpool);
     return 0;
 }
 
@@ -440,15 +605,15 @@ static int usage(FILE *fp, int status)
     fprintf(fp, "\n");
     fprintf(fp, "Indexing Options:\n");
     fprintf(fp, "   -0, --zero-based           coordinates are zero-based\n");
-    fprintf(fp, "   -b, --begin INT            column number for region start [4]\n");
-    fprintf(fp, "   -c, --comment CHAR         skip comment lines starting with CHAR [null]\n");
+    fprintf(fp, "   -b, --begin INT            column number for region start\n");
+    fprintf(fp, "   -c, --comment CHAR         skip comment lines starting with CHAR\n");
     fprintf(fp, "   -C, --csi                  generate CSI index for VCF (default is TBI)\n");
-    fprintf(fp, "   -e, --end INT              column number for region end (if no end, set INT to -b) [5]\n");
+    fprintf(fp, "   -e, --end INT              column number for region end (if no end, set INT to -b)\n");
     fprintf(fp, "   -f, --force                overwrite existing index without asking\n");
     fprintf(fp, "   -m, --min-shift INT        set minimal interval size for CSI indices to 2^INT [14]\n");
-    fprintf(fp, "   -p, --preset STR           gff, bed, sam, vcf\n");
-    fprintf(fp, "   -s, --sequence INT         column number for sequence names (suppressed by -p) [1]\n");
-    fprintf(fp, "   -S, --skip-lines INT       skip first INT lines [0]\n");
+    fprintf(fp, "   -p, --preset STR           gff, bed, sam, vcf, gaf\n");
+    fprintf(fp, "   -s, --sequence INT         column number for sequence names (suppressed by -p)\n");
+    fprintf(fp, "   -S, --skip-lines INT       skip first INT lines\n");
     fprintf(fp, "\n");
     fprintf(fp, "Querying and other options:\n");
     fprintf(fp, "   -h, --print-header         print also the header lines\n");
@@ -457,19 +622,33 @@ static int usage(FILE *fp, int status)
     fprintf(fp, "   -r, --reheader FILE        replace the header with the content of FILE\n");
     fprintf(fp, "   -R, --regions FILE         restrict to regions listed in the file\n");
     fprintf(fp, "   -T, --targets FILE         similar to -R but streams rather than index-jumps\n");
+    fprintf(fp, "   -u, --unique               only output regions once, even if they overlap\n");
+    fprintf(fp, "                              (cannot be used with --separate-regions)\n");
     fprintf(fp, "   -D                         do not download the index file\n");
+    fprintf(fp, "       --cache INT            set cache size to INT megabytes (0 disables) [10]\n");
+    fprintf(fp, "       --separate-regions     separate the output by corresponding regions\n");
+    fprintf(fp, "                              (cannot be used with -u, --unique)\n");
     fprintf(fp, "       --verbosity INT        set verbosity [3]\n");
+    fprintf(fp, "   -@, --threads INT          number of additional threads to use [0]\n");
     fprintf(fp, "\n");
+    fprintf(fp, "Unless one of the options -0, -b, -c, -e, -p, -s, or -S is used when building\n");
+    fprintf(fp, "an index, tabix will attempt to set its configuration by detecting the file\n");
+    fprintf(fp, "type being indexed.  If detection fails, or any of the options above is present,\n");
+    fprintf(fp, "the settings used will be those for the gff preset unless overridden\n");
+    fprintf(fp, "i.e. one-based positions, -s 1 -b 4 -e 5 -c '#' -S 0\n");
     return status;
 }
 
 int main(int argc, char *argv[])
 {
-    int c, detect = 1, min_shift = 0, is_force = 0, list_chroms = 0, do_csi = 0, download_index = 1;
+    int c, detect = 1, min_shift = 0, is_force = 0, list_chroms = 0, do_csi = 0;
     tbx_conf_t conf = tbx_conf_gff;
     char *reheader = NULL;
     args_t args;
     memset(&args,0,sizeof(args_t));
+    args.cache_megs = 10;
+    args.download_index = 1;
+    int32_t new_line_skip = -1;
 
     static const struct option loptions[] =
     {
@@ -492,11 +671,15 @@ int main(int argc, char *argv[])
         {"reheader", required_argument, NULL, 'r'},
         {"version", no_argument, NULL, 1},
         {"verbosity", required_argument, NULL, 3},
+        {"cache", required_argument, NULL, 4},
+        {"separate-regions", no_argument, NULL, 5},
+        {"threads", required_argument, NULL, '@'},
+        {"unique", no_argument, NULL, 'u'},
         {NULL, 0, NULL, 0}
     };
 
     char *tmp;
-    while ((c = getopt_long(argc, argv, "hH?0b:c:e:fm:p:s:S:lr:CR:T:D", loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "hH?0b:c:e:fm:p:s:S:lr:CR:T:uD@:", loptions,NULL)) >= 0)
     {
         switch (c)
         {
@@ -530,6 +713,7 @@ int main(int argc, char *argv[])
                 else if (strcmp(optarg, "bed") == 0) conf = tbx_conf_bed;
                 else if (strcmp(optarg, "sam") == 0) conf = tbx_conf_sam;
                 else if (strcmp(optarg, "vcf") == 0) conf = tbx_conf_vcf;
+                else if (strcmp(optarg, "gaf") == 0) conf = tbx_conf_gaf;
                 else if (strcmp(optarg, "bcf") == 0) detect = 1; // bcf is autodetected, preset is not needed
                 else if (strcmp(optarg, "bam") == 0) detect = 1; // same as bcf
                 else error("The preset string not recognised: '%s'\n", optarg);
@@ -540,17 +724,17 @@ int main(int argc, char *argv[])
                 detect = 0;
                 break;
             case 'S':
-                conf.line_skip = strtol(optarg,&tmp,10);
+                new_line_skip = strtol(optarg,&tmp,10);
                 if ( *tmp ) error("Could not parse argument: -S %s\n", optarg);
                 detect = 0;
                 break;
             case 'D':
-                download_index = 0;
+                args.download_index = 0;
                 break;
             case 1:
                 printf(
 "tabix (htslib) %s\n"
-"Copyright (C) 2020 Genome Research Ltd.\n", hts_version());
+"Copyright (C) 2026 Genome Research Ltd.\n", hts_version());
                 return EXIT_SUCCESS;
             case 2:
                 return usage(stdout, EXIT_SUCCESS);
@@ -560,23 +744,39 @@ int main(int argc, char *argv[])
                 hts_set_log_level(v);
                 break;
             }
+            case 4:
+                args.cache_megs = atoi(optarg);
+                if (args.cache_megs < 0) {
+                    args.cache_megs = 0;
+                } else if (args.cache_megs >= INT_MAX / 1048576) {
+                    args.cache_megs = INT_MAX / 1048576;
+                }
+                break;
+            case 5:
+                args.separate_regs = 1;
+                break;
+            case '@':   //thread count
+                args.threads = atoi(optarg);
+                break;
+            case 'u':
+                args.is_multi = 1;
+                break;
             default: return usage(stderr, EXIT_FAILURE);
         }
+    }
+
+    if (new_line_skip >= 0)
+        conf.line_skip = new_line_skip;
+
+    if (args.is_multi && args.separate_regs) {
+        fprintf(stderr, "tabix: --separate-regions cannot be used with -u\n\n");
+        return usage(stderr, EXIT_FAILURE);
     }
 
     if ( optind==argc ) return usage(stderr, EXIT_FAILURE);
 
     if ( list_chroms )
-        return query_chroms(argv[optind], download_index);
-
-    if ( argc > optind+1 || args.header_only || args.regions_fname || args.targets_fname )
-    {
-        int nregs = 0;
-        char **regs = NULL;
-        if ( !args.header_only )
-            regs = parse_regions(args.regions_fname, argv+optind+1, argc-optind-1, &nregs);
-        return query_regions(&args, argv[optind], regs, nregs, download_index);
-    }
+        return query_chroms(argv[optind], args.download_index);
 
     char *fname = argv[optind];
     int ftype = file_type(fname);
@@ -584,6 +784,7 @@ int main(int argc, char *argv[])
     {
         if ( ftype==IS_GFF ) conf = tbx_conf_gff;
         else if ( ftype==IS_BED ) conf = tbx_conf_bed;
+        else if ( ftype==IS_GAF ) conf = tbx_conf_gaf;
         else if ( ftype==IS_SAM ) conf = tbx_conf_sam;
         else if ( ftype==IS_VCF )
         {
@@ -599,6 +800,14 @@ int main(int argc, char *argv[])
             if ( !min_shift ) min_shift = 14;
         }
     }
+    if ( argc > optind+1 || args.header_only || args.regions_fname || args.targets_fname )
+    {
+        int nregs = 0;
+        char **regs = NULL;
+        if ( !args.header_only )
+            regs = parse_regions(args.regions_fname, argv+optind+1, argc-optind-1, &nregs);
+        return query_regions(&args, &conf, fname, regs, nregs);
+    }
     if ( do_csi )
     {
         if ( !min_shift ) min_shift = 14;
@@ -607,7 +816,7 @@ int main(int argc, char *argv[])
     if ( min_shift!=0 && !do_csi ) do_csi = 1;
 
     if ( reheader )
-        return reheader_file(fname, reheader, ftype, &conf);
+        return reheader_file(fname, reheader, ftype, &conf, args.threads);
 
     char *suffix = ".tbi";
     if ( do_csi ) suffix = ".csi";
@@ -633,42 +842,42 @@ int main(int argc, char *argv[])
     int ret;
     if ( ftype==IS_CRAM )
     {
-        if ( bam_index_build(fname, min_shift)!=0 ) error("bam_index_build failed: %s\n", fname);
+        if ( bam_index_build3(fname, min_shift, args.threads)!=0 ) error("bam_index_build failed: %s\n", fname);
         return 0;
     }
     else if ( do_csi )
     {
         if ( ftype==IS_BCF )
         {
-            if ( bcf_index_build(fname, min_shift)!=0 ) error("bcf_index_build failed: %s\n", fname);
+            if ( bcf_index_build3(fname, NULL, min_shift, args.threads)!=0 ) error("bcf_index_build failed: %s\n", fname);
             return 0;
         }
         if ( ftype==IS_BAM )
         {
-            if ( bam_index_build(fname, min_shift)!=0 ) error("bam_index_build failed: %s\n", fname);
+            if ( bam_index_build3(fname, min_shift, args.threads)!=0 ) error("bam_index_build failed: %s\n", fname);
             return 0;
         }
 
-        switch (ret = tbx_index_build(fname, min_shift, &conf))
+        switch (ret = tbx_index_build3(fname, NULL, min_shift, args.threads, &conf))
         {
             case 0:
                 return 0;
             case -2:
                 error("[tabix] the compression of '%s' is not BGZF\n", fname);
             default:
-                error("tbx_index_build failed: %s\n", fname);
+                error("tbx_index_build3 failed: %s\n", fname);
         }
     }
     else    // TBI index
     {
-        switch (ret = tbx_index_build(fname, min_shift, &conf))
+        switch (ret = tbx_index_build3(fname, NULL, min_shift, args.threads, &conf))
         {
             case 0:
                 return 0;
             case -2:
                 error("[tabix] the compression of '%s' is not BGZF\n", fname);
             default:
-                error("tbx_index_build failed: %s\n", fname);
+                error("tbx_index_build3 failed: %s\n", fname);
         }
     }
 

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2018-2019 Genome Research Ltd.
+Copyright (c) 2018-2020, 2023, 2025-2026 Genome Research Ltd.
 Authors: James Bonfield <jkb@sanger.ac.uk>, Valeriu Ohan <vo2@sanger.ac.uk>
 
 Redistribution and use in source and binary forms, with or without
@@ -36,6 +36,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <errno.h>
 #include "textutils_internal.h"
 #include "header.h"
+#include "htslib/bgzf.h"
+#include "htslib/hfile.h"
+#include "htslib/hts_alloc.h"
+#include "htslib/kseq.h"
 
 // Hash table for removing multiple lines from the header
 KHASH_SET_INIT_STR(rm)
@@ -109,17 +113,20 @@ static int sam_hrecs_add_ref_altnames(sam_hrecs_t *hrecs, int nref, const char *
     return 0;
 }
 
-static void sam_hrecs_remove_ref_altnames(sam_hrecs_t *hrecs, int expected, const char *list) {
+static int sam_hrecs_remove_ref_altnames(sam_hrecs_t *hrecs, int expected, const char *list) {
     const char *token, *sn;
     ks_tokaux_t aux;
     kstring_t str = KS_INITIALIZE;
 
     if (expected < 0 || expected >= hrecs->nref)
-        return;
+        return 0;
     sn = hrecs->ref[expected].name;
 
     for (token = kstrtok(list, ",", &aux); token; token = kstrtok(NULL, NULL, &aux)) {
-        kputsn(token, aux.p - token, ks_clear(&str));
+        if (kputsn(token, aux.p - token, ks_clear(&str)) < 0) {
+            free(str.s);
+            return -1;
+        }
         khint_t k = kh_get(m_s2i, hrecs->ref_hash, str.s);
         if (k != kh_end(hrecs->ref_hash)
             && kh_val(hrecs->ref_hash, k) == expected
@@ -128,6 +135,7 @@ static void sam_hrecs_remove_ref_altnames(sam_hrecs_t *hrecs, int expected, cons
     }
 
     free(str.s);
+    return 0;
 }
 
 /* Updates the hash tables in the sam_hrecs_t structure.
@@ -145,7 +153,7 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
         const char *name = NULL;
         const char *altnames = NULL;
         hts_pos_t len = -1;
-        int r;
+        int r, invLN = 0;
         khint_t k;
 
         while (tag) {
@@ -154,7 +162,11 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
                 name = tag->str+3;
             } else if (tag->str[0] == 'L' && tag->str[1] == 'N') {
                 assert(tag->len >= 3);
+                hts_pos_t tmp = len;
                 len = strtoll(tag->str+3, NULL, 10);
+                if (tmp != -1 && tmp != len) {  //duplicate and different LN
+                    invLN = 1;
+                }
             } else if (tag->str[0] == 'A' && tag->str[1] == 'N') {
                 assert(tag->len >= 3);
                 altnames = tag->str+3;
@@ -167,10 +179,16 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
             return -1; // SN should be present, according to spec.
         }
 
-        if (len == -1) {
-            hts_log_error("Header includes @SQ line \"%s\" with no LN: tag",
+        if (len <= 0) {
+            hts_log_error("Header includes @SQ line \"%s\" with invalid or no LN: tag",
                           name);
             return -1; // LN should be present, according to spec.
+        }
+
+        if (invLN) {
+            hts_log_error("Header includes @SQ line \"%s\" with multiple LN:"
+            " tag with different values.", name);
+            return -1; // LN should not be duplicated or be same
         }
 
         // Seen already?
@@ -235,7 +253,7 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
 
         if (nref == hrecs->ref_sz) {
             size_t new_sz = hrecs->ref_sz >= 4 ? hrecs->ref_sz + (hrecs->ref_sz / 4) : 32;
-            sam_hrec_sq_t *new_ref = realloc(hrecs->ref, sizeof(*hrecs->ref) * new_sz);
+            sam_hrec_sq_t *new_ref = hts_realloc_p(hrecs->ref, sizeof(*hrecs->ref), new_sz);
             if (!new_ref)
                 return -1;
             hrecs->ref = new_ref;
@@ -287,7 +305,7 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
 
         if (nrg == hrecs->rg_sz) {
             size_t new_sz = hrecs->rg_sz >= 4 ? hrecs->rg_sz + hrecs->rg_sz / 4 : 4;
-            sam_hrec_rg_t *new_rg = realloc(hrecs->rg, sizeof(*hrecs->rg) * new_sz);
+            sam_hrec_rg_t *new_rg = hts_realloc_p(hrecs->rg, sizeof(*hrecs->rg), new_sz);
             if (!new_rg)
                 return -1;
             hrecs->rg = new_rg;
@@ -314,7 +332,7 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
 
         if (npg == hrecs->pg_sz) {
             size_t new_sz = hrecs->pg_sz >= 4 ? hrecs->pg_sz + hrecs->pg_sz / 4 : 4;
-            new_pg = realloc(hrecs->pg, sizeof(*hrecs->pg) * new_sz);
+            new_pg = hts_realloc_p(hrecs->pg, sizeof(*hrecs->pg), new_sz);
             if (!new_pg)
                 return -1;
             hrecs->pg = new_pg;
@@ -330,9 +348,14 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
 
         while (tag) {
             if (tag->str[0] == 'I' && tag->str[1] == 'D') {
-                assert(tag->len >= 3);
-                hrecs->pg[npg].name = tag->str + 3;
-                hrecs->pg[npg].name_len = tag->len - 3;
+                /* Avoid duplicate ID tags coming from other applications */
+                if (!hrecs->pg[npg].name) {
+                    assert(tag->len >= 3);
+                    hrecs->pg[npg].name = tag->str + 3;
+                    hrecs->pg[npg].name_len = tag->len - 3;
+                } else {
+                    hts_log_warning("PG line with multiple ID tags. The first encountered was preferred - ID:%s", hrecs->pg[npg].name);
+                }
             } else if (tag->str[0] == 'P' && tag->str[1] == 'P') {
                 // Resolve later if needed
                 khint_t k;
@@ -378,7 +401,7 @@ static int sam_hrecs_update_hashes(sam_hrecs_t *hrecs,
             int *new_pg_end;
             int  new_alloc = hrecs->npg_end_alloc ? hrecs->npg_end_alloc*2 : 4;
 
-            new_pg_end = realloc(hrecs->pg_end, new_alloc * sizeof(int));
+            new_pg_end = hts_realloc_p(hrecs->pg_end, sizeof(int), new_alloc);
             if (!new_pg_end)
                 return -1;
             hrecs->npg_end_alloc = new_alloc;
@@ -421,11 +444,13 @@ static int sam_hrecs_remove_hash_entry(sam_hrecs_t *hrecs, khint32_t type, sam_h
             k = kh_get(m_s2i, hrecs->ref_hash, key);
             if (k != kh_end(hrecs->ref_hash)) {
                 int idx = kh_val(hrecs->ref_hash, k);
+                if (altnames) {
+                    if (sam_hrecs_remove_ref_altnames(hrecs, idx, altnames) < 0)
+                        return -1;
+                }
                 if (idx + 1 < hrecs->nref)
                     memmove(&hrecs->ref[idx], &hrecs->ref[idx+1],
                             sizeof(sam_hrec_sq_t)*(hrecs->nref - idx - 1));
-                if (altnames)
-                    sam_hrecs_remove_ref_altnames(hrecs, idx, altnames);
                 kh_del(m_s2i, hrecs->ref_hash, k);
                 hrecs->nref--;
                 if (hrecs->refs_changed < 0 || hrecs->refs_changed > idx)
@@ -593,7 +618,7 @@ static int sam_hrecs_vadd(sam_hrecs_t *hrecs, const char *type, va_list ap, ...)
 
         if (strncmp(type, "CO", 2)) {
             h_tag->len = 3 + strlen(val);
-            str = string_alloc(hrecs->str_pool, h_tag->len+1);
+            str = string_alloc(hrecs->str_pool, hts_add_sat2(h_tag->len, 1));
             if (!str || snprintf(str, h_tag->len+1, "%2.2s:%s", key, val) < 0)
                 return -1;
             h_tag->str = str;
@@ -628,7 +653,7 @@ static int sam_hrecs_vadd(sam_hrecs_t *hrecs, const char *type, va_list ap, ...)
 
         if (strncmp(type, "CO", 2)) {
             h_tag->len = 3 + strlen(val);
-            str = string_alloc(hrecs->str_pool, h_tag->len+1);
+            str = string_alloc(hrecs->str_pool, hts_add_sat2(h_tag->len, 1));
             if (!str || snprintf(str, h_tag->len+1, "%2.2s:%s", key, val) < 0)
                 return -1;
             h_tag->str = str;
@@ -682,7 +707,7 @@ static void sam_hrecs_free_tags(sam_hrecs_t *hrecs, sam_hrec_tag_t *tag) {
     pool_free(hrecs->tag_pool, tag);
 }
 
-static int sam_hrecs_remove_line(sam_hrecs_t *hrecs, const char *type_name, sam_hrec_type_t *type_found) {
+static int sam_hrecs_remove_line(sam_hrecs_t *hrecs, const char *type_name, sam_hrec_type_t *type_found, int remove_hash) {
     if (!hrecs || !type_name || !type_found)
         return -1;
 
@@ -710,7 +735,7 @@ static int sam_hrecs_remove_line(sam_hrecs_t *hrecs, const char *type_name, sam_
         }
     }
 
-    if (!strncmp(type_name, "SQ", 2) || !strncmp(type_name, "RG", 2))
+    if (remove_hash && (!strncmp(type_name, "SQ", 2) || !strncmp(type_name, "RG", 2)))
         sam_hrecs_remove_hash_entry(hrecs, itype, type_found);
 
     sam_hrecs_free_tags(hrecs, type_found->tag);
@@ -756,6 +781,224 @@ static int sam_hrecs_rebuild_lines(const sam_hrecs_t *hrecs, kstring_t *ks) {
     return 0;
 }
 
+// Print warnings about known log messages that may have been inadvertently
+// merged into SAM files.
+
+static void known_stderr(const char *tool, const char *advice) {
+    hts_log_warning("SAM file corrupted by embedded %s error/log message", tool);
+    hts_log_warning("%s", advice);
+}
+
+// Look for known log messages that may have been inadvertently merged into SAM
+// files, and print advice on how to avoid the problem if one is spotted.
+
+static void warn_if_known_stderr(const char *line, size_t len) {
+    int ilen = len < INT_MAX ? len : INT_MAX;
+    if (kmemmem(line, ilen, "M::bwa_idx_load_from_disk", 25, NULL) != NULL)
+        known_stderr("bwa", "Use `bwa mem -o file.sam ...` or `bwa sampe -f file.sam ...` instead of `bwa ... > file.sam`");
+    else if (kmemmem(line, ilen, "M::mem_pestat", 13, NULL) != NULL)
+        known_stderr("bwa", "Use `bwa mem -o file.sam ...` instead of `bwa mem ... > file.sam`");
+    else if (kmemmem(line, ilen, "loaded/built the index", 22, NULL) != NULL)
+        known_stderr("minimap2", "Use `minimap2 -o file.sam ...` instead of `minimap2 ... > file.sam`");
+}
+
+// Parse a CO line
+// Returns 0 on failure; line length (>= 1) on success
+static size_t parse_comment_line(const char *hdr, size_t len, size_t lno,
+                                 sam_hrecs_t *hrecs, sam_hrec_type_t *h_type) {
+    size_t j;
+    sam_hrec_tag_t *h_tag;
+
+    if (len == 0 || hdr[0] != '\t') {
+        sam_hrecs_error("Missing tab", hdr, len, lno);
+        warn_if_known_stderr(hdr, len);
+        return 0;
+    }
+
+    for (j = 1; j < len && hdr[j] != '\0' && hdr[j] != '\n'; j++)
+        ;
+
+    if (!(h_type->tag = h_tag = pool_alloc(hrecs->tag_pool)))
+        return -1;
+    h_tag->str = string_ndup(hrecs->str_pool, hdr + 1, j - 1);
+    h_tag->len = j - 1;
+    h_tag->next = NULL;
+    if (!h_tag->str)
+        return 0;
+    return j;
+}
+
+// Parse header lines other than CO
+// Returns 0 on failure; line length (>= 1) on success
+static size_t parse_noncomment_line(const char *hdr, size_t len, size_t lno,
+                                    sam_hrecs_t *hrecs, sam_hrec_type_t *h_type,
+                                    khint_t *sq_count, khint_t *an_count) {
+    size_t i = 0;
+    sam_hrec_tag_t *h_tag, *last = NULL;
+    int is_sq = h_type->type == TYPEKEY("SQ");
+
+    // Count reference name
+    if (is_sq)
+        (*sq_count)++;
+
+    do {
+        size_t j;
+
+        if (i == len || hdr[i] != '\t') {
+            sam_hrecs_error("Missing tab", hdr, len, lno);
+            warn_if_known_stderr(hdr, len);
+            return 0;
+        }
+
+        for (j = ++i;
+             j < len && hdr[j] != '\0' && hdr[j] != '\n' && hdr[j] != '\t';
+             j++)
+            ;
+
+        if (j - i < 3 || hdr[i + 2] != ':') {
+            sam_hrecs_error("Malformed key:value pair", hdr, len, lno);
+            warn_if_known_stderr(hdr, len);
+            return 0;
+        }
+
+        // Count alternate names
+        if (is_sq && hdr[i] == 'A' && hdr[i + 1] == 'N') {
+            size_t k;
+            (*an_count)++;
+            for (k = i + 2; k < j; k++)
+                (*an_count) += hdr[k] == ',';
+        }
+
+        if (!(h_tag = pool_alloc(hrecs->tag_pool)))
+            return 0;
+        h_tag->str = string_ndup(hrecs->str_pool, &hdr[i], j-i);
+        h_tag->len = j-i;
+        h_tag->next = NULL;
+        if (!h_tag->str)
+            return 0;
+
+        if (last)
+            last->next = h_tag;
+        else
+            h_type->tag = h_tag;
+
+        last = h_tag;
+        i = j;
+    } while (i < len && hdr[i] != '\0' && hdr[i] != '\n');
+
+    return i;
+}
+
+/** Parse a single header line.
+ * @param         hrecs        Destination sam_hrecs_t struct
+ * @param         hdr          Data to parse
+ * @param         len          Size of @p hdr
+ * @param         lno          Line number, for error / warning messages
+ * @param[out]    line_len_out Returned length of parsed line
+ * @param[in,out] sq_count     Count of SQ lines seen so far
+ * @param[in,out] an_count     Count of alternate names seen so far
+ *
+ * Used by sam_hrecs_parse_lines() and sam_hdr_build_from_sam_file(),
+ * so has to be able to deal with lines that are not NUL terminated.
+ * A single line pointed to by @ph hdr will be parsed into @p hrecs.
+ * @p len gives the size of @p hdr, which may include more than one line
+ * if called from sam_hrecs_parse_lines(). The length of the parsed line
+ * is returned in @p line_len_out.
+ * @p sq_count and @p an_count are pointers to the number of SQ lines
+ * (i.e. references), and the number of alternate names.  These are used
+ * by the caller to set the sizes of the sam_hrecs_t::ref array and
+ * sam_hrecs_t::ref_hash table once all the lines have been parsed.
+ */
+
+static sam_hrec_type_t * sam_hrecs_parse_single_line(sam_hrecs_t *hrecs,
+                                                     const char *hdr,
+                                                     size_t len, size_t lno,
+                                                     size_t *line_len_out,
+                                                     khint_t *sq_count,
+                                                     khint_t *an_count) {
+    int new;
+    khint32_t type;
+    khint_t k;
+    sam_hrec_type_t *h_type;
+    size_t line_len = 0;
+
+    if (hdr[0] != '@') {
+        sam_hrecs_error("Header line does not start with '@'",
+                        hdr, len, lno);
+        return NULL;
+    }
+
+    if (!isalpha_c(hdr[1]) || !isalpha_c(hdr[2])) {
+        sam_hrecs_error("Header line does not have a two character key",
+                        hdr, len, lno);
+        return NULL;
+    }
+    type = TYPEKEY(&hdr[1]);
+
+    if (len < 3 || hdr[3] == '\n')
+        return NULL;
+
+    // Add the header line type
+    if (!(h_type = pool_alloc(hrecs->type_pool)))
+        return NULL;
+
+    h_type->tag = NULL;
+
+    k = kh_put(sam_hrecs_t, hrecs->h, type, &new);
+    if (new < 0)
+        goto error;
+
+    h_type->type = type;
+
+    // Parse the tags on this line
+    if (type == TYPEKEY("CO")) {
+
+        line_len = parse_comment_line(hdr + 3, len - 3, lno,
+                                      hrecs, h_type);
+        if (line_len == 0) // Failed
+            goto error;
+
+    } else {
+
+        line_len = parse_noncomment_line(hdr + 3, len - 3, lno,
+                                         hrecs, h_type,
+                                         sq_count, an_count);
+        if (line_len == 0) // Failed
+            goto error;
+    }
+
+    // Add to end of global list
+    sam_hrecs_global_list_add(hrecs, h_type, NULL);
+
+    // Form the ring, either with self or other lines of this type
+    if (!new) {
+        sam_hrec_type_t *t = kh_val(hrecs->h, k), *p;
+        p = t->prev;
+
+        assert(p->next == t);
+        p->next = h_type;
+        h_type->prev = p;
+
+        t->prev = h_type;
+        h_type->next = t;
+    } else {
+        kh_val(hrecs->h, k) = h_type;
+        h_type->prev = h_type->next = h_type;
+    }
+
+    if (line_len_out)
+        *line_len_out = line_len + 3;
+    return h_type;
+
+ error:
+    // Tidy up as best we can
+    sam_hrecs_free_tags(hrecs, h_type->tag);
+    pool_free(hrecs->type_pool, h_type);
+    return NULL;
+}
+
+// Parse complete header into a sam_hrecs_t structure
+
 static int sam_hrecs_parse_lines(sam_hrecs_t *hrecs, const char *hdr, size_t len) {
     size_t i, lno;
 
@@ -771,125 +1014,62 @@ static int sam_hrecs_parse_lines(sam_hrecs_t *hrecs, const char *hdr, size_t len
         return -1;
     }
 
-    for (i = 0, lno = 1; i < len - 3 && hdr[i] != '\0'; i++, lno++) {
-        khint32_t type;
-        khint_t k;
+    sam_hrec_type_t *first_h_type = NULL;
+    sam_hrec_type_t *last_h_type = NULL;
+    khint_t sq_count = 0, an_count = 0;
+    size_t line_len = 0;
 
-        int l_start = i, new;
+    for (i = 0, lno = 1; i < len - 3 && hdr[i] != '\0'; lno++) {
         sam_hrec_type_t *h_type;
-        sam_hrec_tag_t *h_tag, *last;
-
-        if (hdr[i] != '@') {
-            sam_hrecs_error("Header line does not start with '@'",
-                          &hdr[l_start], len - l_start, lno);
+        h_type = sam_hrecs_parse_single_line(hrecs, &hdr[i], len - i,
+                                             lno, &line_len,
+                                             &sq_count, &an_count);
+        if (!h_type)
             return -1;
+
+        i += line_len + 1;
+
+        // Keep track of first / last new record so they can be passed to
+        // sam_hrecs_update_hashes() below.  Ignore HD as it may be stored
+        // out of order (it always goes at the start) and
+        // sam_hrecs_update_hashes() does nothing with HD.
+        if (h_type->type != TYPEKEY("HD")) {
+            if (!first_h_type)
+                first_h_type = h_type;
+            last_h_type = h_type;
         }
-
-        if (!isalpha_c(hdr[i+1]) || !isalpha_c(hdr[i+2])) {
-            sam_hrecs_error("Header line does not have a two character key",
-                          &hdr[l_start], len - l_start, lno);
-            return -1;
-        }
-        type = TYPEKEY(&hdr[i+1]);
-
-        i += 3;
-        if (i == len || hdr[i] == '\n')
-            continue;
-
-        // Add the header line type
-        if (!(h_type = pool_alloc(hrecs->type_pool)))
-            return -1;
-        k = kh_put(sam_hrecs_t, hrecs->h, type, &new);
-        if (new < 0)
-            return -1;
-
-        h_type->type = type;
-
-        // Add to end of global list
-        sam_hrecs_global_list_add(hrecs, h_type, NULL);
-
-        // Form the ring, either with self or other lines of this type
-        if (!new) {
-            sam_hrec_type_t *t = kh_val(hrecs->h, k), *p;
-            p = t->prev;
-
-            assert(p->next == t);
-            p->next = h_type;
-            h_type->prev = p;
-
-            t->prev = h_type;
-            h_type->next = t;
-        } else {
-            kh_val(hrecs->h, k) = h_type;
-            h_type->prev = h_type->next = h_type;
-        }
-
-        // Parse the tags on this line
-        last = NULL;
-        if (type == TYPEKEY("CO")) {
-            size_t j;
-
-            if (i == len || hdr[i] != '\t') {
-                sam_hrecs_error("Missing tab",
-                              &hdr[l_start], len - l_start, lno);
-                return -1;
-            }
-
-            for (j = ++i; j < len && hdr[j] != '\0' && hdr[j] != '\n'; j++)
-                ;
-
-            if (!(h_type->tag = h_tag = pool_alloc(hrecs->tag_pool)))
-                return -1;
-            h_tag->str = string_ndup(hrecs->str_pool, &hdr[i], j-i);
-            h_tag->len = j-i;
-            h_tag->next = NULL;
-            if (!h_tag->str)
-                return -1;
-
-            i = j;
-
-        } else {
-            do {
-                size_t j;
-
-                if (i == len || hdr[i] != '\t') {
-                    sam_hrecs_error("Missing tab",
-                                  &hdr[l_start], len - l_start, lno);
-                    return -1;
-                }
-
-                for (j = ++i; j < len && hdr[j] != '\0' && hdr[j] != '\n' && hdr[j] != '\t'; j++)
-                    ;
-
-                if (j - i < 3 || hdr[i + 2] != ':') {
-                    sam_hrecs_error("Malformed key:value pair",
-                                   &hdr[l_start], len - l_start, lno);
-                    return -1;
-                }
-
-                if (!(h_tag = pool_alloc(hrecs->tag_pool)))
-                    return -1;
-                h_tag->str = string_ndup(hrecs->str_pool, &hdr[i], j-i);
-                h_tag->len = j-i;
-                h_tag->next = NULL;
-                if (!h_tag->str)
-                    return -1;
-
-                if (last)
-                    last->next = h_tag;
-                else
-                    h_type->tag = h_tag;
-
-                last = h_tag;
-                i = j;
-            } while (i < len && hdr[i] != '\0' && hdr[i] != '\n');
-        }
-
-        /* Update RG/SQ hashes */
-        if (-1 == sam_hrecs_update_hashes(hrecs, type, h_type))
-            return -1;
     }
 
+    // Reserve space in hash tables and refs array
+    if (sq_count) {
+        // It's possible that some entries are already in the hash table,
+        // e.g. via sam_hrecs_refs_from_targets_array(), so only reserve
+        // space beyond what's already there.
+        khint_t ref_name_count = sq_count + an_count;
+        khint_t sz = kh_size(hrecs->ref_hash);
+        if (ref_name_count > sz
+            && kh_grow_to_fit(m_s2i, hrecs->ref_hash, ref_name_count - sz) < 0)
+            return -1;
+
+        if (hrecs->ref_sz < sq_count) {
+            sam_hrec_sq_t *new_ref = hts_realloc_p(hrecs->ref,
+                                                   sizeof(*hrecs->ref), sq_count);
+            if (!new_ref)
+                return -1;
+            hrecs->ref = new_ref;
+            hrecs->ref_sz = sq_count;
+        }
+    }
+
+    // Update RG/SQ/PG hashes
+    if (first_h_type) {
+        sam_hrec_type_t *h_type = first_h_type->global_prev;
+        do {
+            h_type = h_type->global_next;
+            if (-1 == sam_hrecs_update_hashes(hrecs, h_type->type, h_type))
+                return -1;
+        } while (h_type != last_h_type);
+    }
     return 0;
 }
 
@@ -907,13 +1087,13 @@ int sam_hdr_update_target_arrays(sam_hdr_t *bh, const sam_hrecs_t *hrecs,
 
     // Grow arrays if necessary
     if (bh->n_targets < hrecs->nref) {
-        char **new_names = realloc(bh->target_name,
-                                   hrecs->nref * sizeof(*new_names));
+        char **new_names = hts_realloc_p(bh->target_name, sizeof(*new_names),
+                                         hrecs->nref);
         if (!new_names)
             return -1;
         bh->target_name = new_names;
-        uint32_t *new_lens = realloc(bh->target_len,
-                                     hrecs->nref * sizeof(*new_lens));
+        uint32_t *new_lens = hts_realloc_p(bh->target_len, sizeof(*new_lens),
+                                           hrecs->nref);
         if (!new_lens)
             return -1;
         bh->target_len = new_lens;
@@ -1021,14 +1201,17 @@ static int sam_hrecs_refs_from_targets_array(sam_hrecs_t *hrecs,
     }
 
     if (hrecs->ref_sz < bh->n_targets) {
-        sam_hrec_sq_t *new_ref = realloc(hrecs->ref,
-                                         bh->n_targets * sizeof(*new_ref));
+        sam_hrec_sq_t *new_ref = hts_realloc_p(hrecs->ref, sizeof(*new_ref),
+                                               bh->n_targets);
         if (!new_ref)
             return -1;
 
         hrecs->ref = new_ref;
         hrecs->ref_sz = bh->n_targets;
     }
+
+    if (kh_grow_to_fit(m_s2i, hrecs->ref_hash, bh->n_targets) != 0)
+        goto fail;
 
     for (tid = 0; tid < bh->n_targets; tid++) {
         khint_t k;
@@ -1144,6 +1327,209 @@ int sam_hdr_fill_hrecs(sam_hdr_t *bh) {
     return 0;
 }
 
+// Check header type is valid according to the SAM specification
+
+static int valid_sam_header_type(const char *s) {
+    if (s[0] != '@') return 0;
+    switch (s[1]) {
+    case 'H':
+        return s[2] == 'D' && s[3] == '\t';
+    case 'S':
+        return s[2] == 'Q' && s[3] == '\t';
+    case 'R':
+    case 'P':
+        return s[2] == 'G' && s[3] == '\t';
+    case 'C':
+        return s[2] == 'O';
+    }
+    return 0;
+}
+
+/** Populate sam_hdr_t from SAM file content
+ *
+ * @param hdr empty header struct to be filled
+ * @param fp  File to read from
+ * @return 0 on success
+ *        -1 on failure
+ *
+ * This function is used to build the header structure when reading SAM files.
+ * The lines read from the file are used to create sam_hrecs_t structures.
+ * The function also populates sam_hdr_t::text, sam_hdr_t::l_text,
+ * sam_hdr_t::target_name and sam_hdr_t::target_len.
+ */
+int sam_hdr_build_from_sam_file(sam_hdr_t *hdr, htsFile* fp) {
+    kstring_t str = { 0, 0, NULL };
+    int ret;
+    int next_c = '@';
+    sam_hrec_type_t *first_h_type = NULL;
+    sam_hrec_type_t *last_h_type = NULL;
+    sam_hrecs_t *hrecs = sam_hrecs_new();
+    size_t lno = 0;
+    khint_t sq_count = 0, an_count = 0;
+
+    if (!hrecs)
+        return -1;
+
+    hdr->hrecs = hrecs;
+
+    while (next_c == '@' && (ret = hts_getline(fp, KS_SEP_LINE, &fp->line)) >= 0) {
+        sam_hrec_type_t *h_type;
+
+        lno++;
+        if (!fp->line.s || fp->line.s[0] != '@')
+            break;
+
+        if (fp->line.l < 3
+            || !isalpha_c(fp->line.s[1]) || !isalpha_c(fp->line.s[2])) {
+            sam_hrecs_error("Header line does not have a two character key",
+                            fp->line.s, fp->line.l, lno);
+            goto error;
+        }
+
+        if (fp->line.l == 3 && strncmp(fp->line.s, "@CO", 3) == 0) {
+            // HTSlib's original SAM reader let you get away with an untabbed
+            // @CO line
+            if (kputc('\t', &fp->line) < 0)
+                goto error;
+        }
+
+        if (!valid_sam_header_type(fp->line.s)) {
+            hts_log_error("Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
+            warn_if_known_stderr(fp->line.s, fp->line.l);
+            goto error;
+        }
+
+        h_type = sam_hrecs_parse_single_line(hrecs, fp->line.s, fp->line.l,
+                                             lno, NULL, &sq_count, &an_count);
+        if (!h_type)
+            goto error;
+
+        if (h_type->type != TYPEKEY("HD")) {
+            if (!first_h_type)
+                first_h_type = h_type;
+            last_h_type = h_type;
+        }
+
+        if (kputsn(fp->line.s, fp->line.l, &str) < 0)
+            goto error;
+
+        if (kputc('\n', &str) < 0)
+            goto error;
+
+        if (fp->is_bgzf) {
+            next_c = bgzf_peek(fp->fp.bgzf);
+        } else {
+            unsigned char nc;
+            ssize_t pret = hpeek(fp->fp.hfile, &nc, 1);
+            next_c = pret > 0 ? nc : pret - 1;
+        }
+        if (next_c < -1)
+            goto error;
+    }
+    if (next_c != '@')
+        fp->line.l = 0;
+
+    if (ret < -1)
+        goto error;
+
+    if (sq_count == 0 && fp->fn_aux) {
+        // No @SQ lines found.  Try to get them from the fasta index.
+        kstring_t line = { 0, 0, NULL };
+
+        /* The reference index (.fai) is actually needed here */
+        char *fai_fn = fp->fn_aux;
+        char *fn_delim = strstr(fp->fn_aux, HTS_IDX_DELIM);
+        if (fn_delim)
+            fai_fn = fn_delim + strlen(HTS_IDX_DELIM);
+
+        hFILE* f = hopen(fai_fn, "r");
+        int e = 0;
+        if (f == NULL)
+            goto error;
+
+        while (line.l = 0, khgetline(&line, f) >= 0) {
+            char* tab = strchr(line.s, '\t');
+            size_t l_start = str.l;
+            sam_hrec_type_t *h_type;
+            hts_pos_t ln;
+
+            if (tab == NULL)
+                continue;
+
+            ln = strtoll(tab, NULL, 10);
+
+            e |= kputs("@SQ\tSN:", &str) < 0;
+            e |= kputsn(line.s, tab - line.s, &str) < 0;
+            e |= kputs("\tLN:", &str) < 0;
+            e |= kputll(ln, &str) < 0;
+            e |= kputc('\n', &str) < 0;
+            if (e)
+                break;
+
+            h_type = sam_hrecs_parse_single_line(hrecs, &str.s[l_start],
+                                                 str.l - l_start,
+                                                 lno, NULL,
+                                                 &sq_count, &an_count);
+            if (!h_type)
+                goto error;
+
+            if (!first_h_type)
+                first_h_type = h_type;
+            last_h_type = h_type;
+        }
+
+        ks_free(&line);
+        if (hclose(f) != 0) {
+            hts_log_error("Error on closing %s", fai_fn);
+            e = 1;
+        }
+        if (e)
+            goto error;
+    }
+
+    // Reserve space in hash tables
+    if (sq_count) {
+        // Hash table should be empty at the moment
+        if (kh_grow_to_fit(m_s2i, hrecs->ref_hash, sq_count + an_count) < 0)
+            goto error;
+
+        if (hrecs->ref_sz < sq_count) {
+            sam_hrec_sq_t *new_ref = hts_realloc_p(hrecs->ref,
+                                                   sizeof(*hrecs->ref), sq_count);
+            if (!new_ref)
+                goto error;
+            hrecs->ref = new_ref;
+            hrecs->ref_sz = sq_count;
+        }
+    }
+
+    // Update RG/SQ/PG hashes
+    if (first_h_type) {
+        sam_hrec_type_t *h_type = first_h_type->global_prev;
+        do {
+            h_type = h_type->global_next;
+            if (-1 == sam_hrecs_update_hashes(hrecs, h_type->type, h_type))
+                goto error;
+        } while (h_type != last_h_type);
+    }
+
+    if (str.l == 0) {
+        if (kputsn("", 0, &str) < 0)
+            goto error;
+    }
+    hdr->l_text = str.l;
+    hdr->text = ks_release(&str);
+
+    if (sam_hdr_update_target_arrays(hdr, hrecs, 0) < 0)
+        goto error;
+
+    return 0;
+
+ error:
+    ks_free(&str);
+    return -1;
+}
+
 /** Remove outdated header text
 
     @param bh     BAM header
@@ -1244,8 +1630,10 @@ int sam_hdr_rebuild(sam_hdr_t *bh) {
     if (!hrecs->dirty)
         return 0;
 
-    if (hrecs->pgs_changed)
-        sam_hdr_link_pg(bh);
+    if (hrecs->pgs_changed && sam_hdr_link_pg(bh) < 0) {
+        hts_log_error("Linking @PG lines has failed");
+        return -1;
+    }
 
     kstring_t ks = KS_INITIALIZE;
     if (sam_hrecs_rebuild_text(hrecs, &ks) != 0) {
@@ -1422,7 +1810,7 @@ int sam_hdr_remove_line_id(sam_hdr_t *bh, const char *type, const char *ID_key, 
     if (!type_found)
         return 0;
 
-    int ret = sam_hrecs_remove_line(hrecs, type, type_found);
+    int ret = sam_hrecs_remove_line(hrecs, type, type_found, 1);
     if (ret == 0) {
         if (hrecs->refs_changed >= 0 && rebuild_target_arrays(bh) != 0)
             return -1;
@@ -1443,7 +1831,7 @@ int sam_hdr_remove_line_id(sam_hdr_t *bh, const char *type, const char *ID_key, 
 
 int sam_hdr_remove_line_pos(sam_hdr_t *bh, const char *type, int position) {
     sam_hrecs_t *hrecs;
-    if (!bh || !type || position <= 0)
+    if (!bh || !type || position < 0)
         return -1;
 
     if (!(hrecs = bh->hrecs)) {
@@ -1462,7 +1850,7 @@ int sam_hdr_remove_line_pos(sam_hdr_t *bh, const char *type, int position) {
     if (!type_found)
         return -1;
 
-    int ret = sam_hrecs_remove_line(hrecs, type, type_found);
+    int ret = sam_hrecs_remove_line(hrecs, type, type_found, 1);
     if (ret == 0) {
         if (hrecs->refs_changed >= 0 && rebuild_target_arrays(bh) != 0)
             return -1;
@@ -1602,6 +1990,37 @@ int sam_hdr_update_line(sam_hdr_t *bh, const char *type,
     return ret;
 }
 
+static int rebuild_hash(sam_hrecs_t *hrecs, const char *type) {
+    sam_hrec_type_t *head, *step;
+    khiter_t k;
+
+    if (strncmp(type, "SQ", 2) == 0) {
+        hrecs->nref = 0;
+        kh_clear(m_s2i, hrecs->ref_hash);
+    } else if (strncmp(type, "RG", 2) == 0) {
+        hrecs->nrg = 0;
+        kh_clear(m_s2i, hrecs->rg_hash);
+    }
+
+    k = kh_get(sam_hrecs_t, hrecs->h, TYPEKEY(type));
+
+    if (k != kh_end(hrecs->h)) { // something to rebuild
+        head = kh_val(hrecs->h, k);
+        step = head;
+
+        do {
+            if (sam_hrecs_update_hashes(hrecs, TYPEKEY(type), step) == -1) {
+                hts_log_error("Unable to rebuild hashes");
+                return -1;
+            }
+
+            step = step->next;
+        } while (step != head);
+    }
+
+    return 0;
+}
+
 int sam_hdr_remove_except(sam_hdr_t *bh, const char *type, const char *ID_key, const char *ID_value) {
     sam_hrecs_t *hrecs;
     if (!bh || !type)
@@ -1636,11 +2055,21 @@ int sam_hdr_remove_except(sam_hdr_t *bh, const char *type, const char *ID_key, c
     while (step != type_found) {
         sam_hrec_type_t *to_remove = step;
         step = step->next;
-        ret &= sam_hrecs_remove_line(hrecs, type, to_remove);
+        ret &= sam_hrecs_remove_line(hrecs, type, to_remove, 0);
     }
 
     if (remove_all)
-        ret &= sam_hrecs_remove_line(hrecs, type, type_found);
+        ret &= sam_hrecs_remove_line(hrecs, type, type_found, 0);
+
+    /* if RG or SQ, delete then rebuild the hashes (as it is faster
+       to rebuild than delete one by one).
+    */
+
+    if ((strncmp(type, "SQ", 2) == 0) || (strncmp(type, "RG", 2) == 0)) {
+        if (rebuild_hash(hrecs, type)) {
+            return -1;
+        }
+    }
 
     if (!ret && hrecs->dirty)
         redact_header_text(bh);
@@ -1684,7 +2113,7 @@ int sam_hdr_remove_lines(sam_hdr_t *bh, const char *type, const char *id, void *
            if (k == kh_end(rh)) { // value is not in the hash table, so remove
                sam_hrec_type_t *to_remove = step;
                step = step->next;
-               ret |= sam_hrecs_remove_line(hrecs, type, to_remove);
+               ret |= sam_hrecs_remove_line(hrecs, type, to_remove, 0);
            } else {
                step = step->next;
            }
@@ -1700,8 +2129,20 @@ int sam_hdr_remove_lines(sam_hdr_t *bh, const char *type, const char *id, void *
        if (k == kh_end(rh)) { // value is not in the hash table, so remove
            sam_hrec_type_t *to_remove = head;
            head = head->next;
-           ret |= sam_hrecs_remove_line(hrecs, type, to_remove);
+           ret |= sam_hrecs_remove_line(hrecs, type, to_remove, 0);
        }
+    }
+
+    /* if RG or SQ, delete then rebuild the hashes (as it is faster
+       to rebuild than delete one by one).
+    */
+
+    if ((strncmp(type, "SQ", 2) == 0) || (strncmp(type, "RG", 2) == 0)) {
+        if (rebuild_hash(hrecs, type)) {
+            return -1;
+        }
+        if (strncmp(type, "SQ", 2) == 0)
+            ret |= rebuild_target_arrays(bh);
     }
 
     if (!ret && hrecs->dirty)
@@ -2025,7 +2466,7 @@ hts_pos_t sam_hdr_tid2len(const sam_hdr_t *h, int tid) {
 
 /*
  * Fixes any PP links in @PG headers.
- * If the entries are in order then this doesn't need doing, but incase
+ * If the entries are in order then this doesn't need doing, but in case
  * our header is out of order this goes through the hrecs->pg[] array
  * setting the prev_id field.
  *
@@ -2049,14 +2490,17 @@ static int sam_hdr_link_pg(sam_hdr_t *bh) {
         hrecs = bh->hrecs;
     }
 
-    if (!hrecs->pgs_changed)
+    if (!hrecs->pgs_changed || !hrecs->npg)
         return 0;
 
     hrecs->npg_end_alloc = hrecs->npg;
-    new_pg_end = realloc(hrecs->pg_end, hrecs->npg * sizeof(*new_pg_end));
+    new_pg_end = hts_realloc_p(hrecs->pg_end, sizeof(*new_pg_end), hrecs->npg);
     if (!new_pg_end)
         return -1;
     hrecs->pg_end = new_pg_end;
+    int *chain_size = calloc(hrecs->npg, sizeof(int));
+    if (!chain_size)
+        return -1;
 
     for (i = 0; i < hrecs->npg; i++)
         hrecs->pg_end[i] = i;
@@ -2078,24 +2522,44 @@ static int sam_hdr_link_pg(sam_hdr_t *bh) {
         k = kh_get(m_s2i, hrecs->pg_hash, tag->str+3);
 
         if (k == kh_end(hrecs->pg_hash)) {
-            ret = -1;
+            hts_log_warning("PG line with ID:%s has a PP link to missing program '%s'",
+                    hrecs->pg[i].name, tag->str+3);
             continue;
         }
 
-        hrecs->pg[i].prev_id = hrecs->pg[kh_val(hrecs->pg_hash, k)].id;
-        hrecs->pg_end[kh_val(hrecs->pg_hash, k)] = -1;
+        int pp_idx = kh_val(hrecs->pg_hash, k);
+        if (pp_idx == i) {
+            hts_log_warning("PG line with ID:%s has a PP link to itself",
+                            hrecs->pg[i].name);
+            continue;
+        }
+
+        hrecs->pg[i].prev_id = hrecs->pg[pp_idx].id;
+        hrecs->pg_end[pp_idx] = -1;
+        chain_size[i] = chain_size[pp_idx]+1;
     }
 
+    int last_end = -1;
     for (i = j = 0; i < hrecs->npg; i++) {
-        if (hrecs->pg_end[i] != -1)
-            hrecs->pg_end[j++] = hrecs->pg_end[i];
+        if (hrecs->pg_end[i] != -1) {
+            last_end = hrecs->pg_end[i];
+            if (chain_size[i] > 0)
+                hrecs->pg_end[j++] = hrecs->pg_end[i];
+        }
     }
+    /* Only leafs? Choose the last one! */
+    if (!j && hrecs->npg_end > 0 && last_end >= 0) {
+        hrecs->pg_end[0] = last_end;
+        j = 1;
+    }
+
     hrecs->npg_end = j;
     hrecs->pgs_changed = 0;
 
     /* mark as dirty or empty for rebuild */
     hrecs->dirty = 1;
     redact_header_text(bh);
+    free(chain_size);
 
     return ret;
 }
@@ -2126,7 +2590,8 @@ const char *sam_hdr_pg_id(sam_hdr_t *bh, const char *name) {
     name_len = strlen(name);
     if (name_len > 1000) name_len = 1000;
     if (hrecs->ID_buf_sz < name_len + name_extra) {
-        char *new_ID_buf = realloc(hrecs->ID_buf, name_len + name_extra);
+        char *new_ID_buf = realloc(hrecs->ID_buf,
+                                   hts_add_sat2(name_len, name_extra));
         if (new_ID_buf == NULL)
             return NULL;
         hrecs->ID_buf = new_ID_buf;
@@ -2170,6 +2635,12 @@ int sam_hdr_add_pg(sam_hdr_t *bh, const char *name, ...) {
         hrecs = bh->hrecs;
     }
 
+    bh->hrecs->pgs_changed = 1;
+    if (sam_hdr_link_pg(bh) < 0) {
+        hts_log_error("Error linking @PG lines");
+        return -1;
+    }
+
     va_list args;
     // Check for ID / PN / PP tags in varargs list
     va_start(args, name);
@@ -2204,7 +2675,7 @@ int sam_hdr_add_pg(sam_hdr_t *bh, const char *name, ...) {
 
     if (!specified_pp && hrecs->npg_end) {
         /* Copy ends array to avoid us looping while modifying it */
-        int *end = malloc(hrecs->npg_end * sizeof(int));
+        int *end = hts_malloc_p(sizeof(int), hrecs->npg_end);
         int i, nends = hrecs->npg_end;
 
         if (!end)
@@ -2218,6 +2689,7 @@ int sam_hdr_add_pg(sam_hdr_t *bh, const char *name, ...) {
                 free(end);
                 return -1;
             }
+            assert(end[i] >= 0 && end[i] < hrecs->npg);
             va_start(args, name);
             if (-1 == sam_hrecs_vadd(hrecs, "PG", args,
                                      "ID", id,
@@ -2270,7 +2742,7 @@ void sam_hdr_incr_ref(sam_hdr_t *bh) {
  * Returns a sam_hrecs_t struct on success (free with sam_hrecs_free())
  *         NULL on failure
  */
-sam_hrecs_t *sam_hrecs_new() {
+sam_hrecs_t *sam_hrecs_new(void) {
     sam_hrecs_t *hrecs = calloc(1, sizeof(*hrecs));
 
     if (!hrecs)
@@ -2503,7 +2975,7 @@ int sam_hrecs_vupdate(sam_hrecs_t *hrecs, sam_hrec_type_t *type, va_list ap) {
         }
 
         tag->len = 3 + strlen(v);
-        str = string_alloc(hrecs->str_pool, tag->len+1);
+        str = string_alloc(hrecs->str_pool, hts_add_sat2(tag->len, 1));
         if (!str)
             return -1;
 
@@ -2584,8 +3056,10 @@ int sam_hrecs_remove_key(sam_hrecs_t *hrecs,
         if (sn_tag) {
             assert(sn_tag->len >= 3);
             khint_t k = kh_get(m_s2i, hrecs->ref_hash, sn_tag->str + 3);
-            if (k != kh_end(hrecs->ref_hash))
-                sam_hrecs_remove_ref_altnames(hrecs, kh_val(hrecs->ref_hash, k), tag->str + 3);
+            if (k != kh_end(hrecs->ref_hash)) {
+                if (sam_hrecs_remove_ref_altnames(hrecs, kh_val(hrecs->ref_hash, k), tag->str + 3) < 0)
+                    return -1;
+            }
         }
     }
 
@@ -2712,4 +3186,47 @@ enum sam_group_order sam_hrecs_group_order(sam_hrecs_t *hrecs) {
     }
 
     return go;
+}
+
+
+/*
+ *
+ * Removes all the instances of a tag.
+ * Returns number removed (can be 0) or -1 on a fail.
+ *
+ */
+int sam_hdr_remove_tag_all(sam_hdr_t *bh, const char *type, const char *tag_id) {
+    sam_hrecs_t *hrecs;
+    sam_hrec_type_t *t1, *t2;
+    khint_t k;
+    int ret = 0;
+    int deleted = 0;
+
+    if (!bh || !type || !tag_id)
+        return -1;
+
+    if (!(hrecs = bh->hrecs)) {
+        if (sam_hdr_fill_hrecs(bh) != 0)
+            return -1;
+        hrecs = bh->hrecs;
+    }
+
+    k = kh_get(sam_hrecs_t, hrecs->h, TYPEKEY(type));
+
+    if (k == kh_end(hrecs->h))
+        return 0;
+
+    t1 = t2 = kh_val(hrecs->h, k);
+
+    do {
+        if ((ret = sam_hrecs_remove_key(hrecs, t1, tag_id)) == 1) {
+            deleted++;
+        } else if (ret == -1) {
+            return -1;
+        }
+
+        t1 = t1->next;
+    } while (t1 != t2);
+
+    return deleted;
 }

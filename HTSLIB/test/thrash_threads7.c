@@ -36,12 +36,13 @@ DEALINGS IN THE SOFTWARE.
 #include <unistd.h>
 #include <sys/time.h>
 #include <errno.h>
-#include "htslib/thread_pool.h"
 
+#include "../htslib/thread_pool.h"
+#include "../hts_internal.h"
 
 void *job(void *v) {
     unsigned int *usecs = (unsigned int *) v;
-    usleep(*usecs);
+    hts_usleep(*usecs);
     return NULL;
 }
 
