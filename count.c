@@ -1893,6 +1893,7 @@ void Sorting(char *path, char *root)
   if (PRO_TABLE == NULL)
     { int   i, f;
 
+      OUTPUT_BEGUN = 1;
       sprintf(fname,"%s/%s.hist",path,root);
       f = open(fname,O_WRONLY|O_CREAT|O_TRUNC,S_IRWXU|S_IRWXG|S_IRWXO);
       write(f,&KMER,sizeof(int));

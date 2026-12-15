@@ -123,7 +123,10 @@ void *LSD_Sort(int64 nelem, void *src, void *trg, int rsize, int *bytes)
   asize = nelem*rsize;
   RSIZE = rsize;
 
-  LEX_zdiv = ((nelem-1)/NTHREADS + 1)*RSIZE;
+  if (nelem > 0)
+    LEX_zdiv = ((nelem-1)/NTHREADS + 1)*RSIZE;
+  else
+    LEX_zdiv = RSIZE;
   LEX_src  = (uint8 *) src;
   LEX_trg  = (uint8 *) trg;
 

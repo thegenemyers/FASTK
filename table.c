@@ -367,8 +367,8 @@ void Merge_Tables(char *path, char *root)
   //  Allocate all working data structures
  
   BUFLEN_UINT8 = SORT_MEMORY/((NPARTS+1)*NTHREADS);
-  if (BUFLEN_UINT8 > 0x7fffffffll)
-    BUFLEN_UINT8 = 0x7ffffff8ll;
+  if (BUFLEN_UINT8 > 0x40000000)
+    BUFLEN_UINT8 = 0x40000000;
 
   heap   = (IO_block **) Malloc(sizeof(IO_block *)*(NPARTS+1)*NTHREADS,"Allocating heap");
   io     = (IO_block *) Malloc(sizeof(IO_block)*(NPARTS+1)*NTHREADS,"Allocating IO buffers");
@@ -424,6 +424,7 @@ void Merge_Tables(char *path, char *root)
 
   //  Remove previous table result if any
 
+  OUTPUT_BEGUN = 1;
   sprintf(fname,"rm -f %s/%s.ktab %s/.%s.ktab.*",path,root,path,root);
   system(fname);
 

@@ -1327,6 +1327,11 @@ int main(int argc, char *argv[])
       { Assignment *a = parse_assignment(argv[c],narg);
         if (a == NULL)
           exit (1);
+        if (access(a->path,W_OK|X_OK) != 0)
+          { fprintf(stderr,"%s: Cannot write output %s to directory %s\n",
+                           Prog_Name,a->root,a->path);
+            exit (1);
+          }
         if (DO_TABLE)
           { FILE *f;
             int   x, yes;
@@ -1338,13 +1343,17 @@ int main(int argc, char *argv[])
                        Catenate(a->path,"/",a->root,".ktab"));
                 fflush(stdout);
                 yes = 0;
-                while ((x = getc(stdin)) != '\n')
+                while ((x = getc(stdin)) != '\n' && x != EOF)
                   if (x == 'y' || x == 'Y')
                     yes = 1;
                   else if (x == 'n' || x == 'N')
                     yes = 0;
                 if (!yes)
-                  exit (1);
+                  { if (x == EOF)
+                      fprintf(stderr,"\n%s: Not overwriting %s\n",Prog_Name,
+                                      Catenate(a->path,"/",a->root,".ktab"));
+                    exit (1);
+                  }
               }
           }
         A[c-1] = a;
@@ -1438,8 +1447,14 @@ int main(int argc, char *argv[])
           out[t] = out[t-1] + nass;
         for (t = 0; t < NTHREADS; t++)
           for (a = 0; a < nass; a++)
-            out[t][a] = fopen(Catenate(A[a]->path,"/.",A[a]->root,
-                                        Numbered_Suffix(".ktab.",t+1,"")),"w");
+            { char *name = Catenate(A[a]->path,"/.",A[a]->root,Numbered_Suffix(".ktab.",t+1,""));
+
+              out[t][a] = fopen(name,"w");
+              if (out[t][a] == NULL)
+                { fprintf(stderr,"%s: Cannot open %s for writing\n",Prog_Name,name);
+                  exit (1);
+                }
+            }
       }
 
     seq = Current_Kmer(S[0],NULL);
@@ -1511,8 +1526,14 @@ int main(int argc, char *argv[])
           mins[a] = S[a]->minval;
 
         for (a = 0; a < nass; a++)
-          { FILE  *f   = fopen(Catenate(A[a]->path,"/",A[a]->root,".ktab"),"w");
-            int64 *prf = prefx[a];
+          { char  *name = Catenate(A[a]->path,"/",A[a]->root,".ktab");
+            FILE  *f    = fopen(name,"w");
+            int64 *prf  = prefx[a];
+
+            if (f == NULL)
+              { fprintf(stderr,"%s: Cannot open %s for writing\n",Prog_Name,name);
+                exit (1);
+              }
 
             minval = eval_minimums(A[a]->expr,mins);
 
@@ -1545,6 +1566,11 @@ int main(int argc, char *argv[])
               }
 
             f = fopen(Catenate(A[i]->path,"/",A[i]->root,".hist"),"w");
+            if (f == NULL)
+              { fprintf(stderr,"%s: Cannot open %s for writing\n",Prog_Name,
+                               Catenate(A[i]->path,"/",A[i]->root,".hist"));
+                exit (1);
+              }
             fwrite(&(S[0]->kmer),sizeof(int),1,f);
             fwrite(&HIST_LOW,sizeof(int),1,f);
             fwrite(&HIST_HGH,sizeof(int),1,f);

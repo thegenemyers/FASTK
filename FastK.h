@@ -42,8 +42,9 @@ extern int    DO_TABLE;    // Zero or table cutoff
 extern int    DO_PROFILE;  // Do or not
 extern Kmer_Stream *PRO_TABLE;   //  Kmer stream of profile option (only if relative profile)
 extern char        *PRO_NAME;    //  Name of profile table
-extern int    BC_PREFIX;   // Ignore prefix of each read of this length
-extern int    COMPRESS;    // Homopolymer compress the input
+extern int    OUTPUT_BEGUN; // This run has started to remove or write its final outputs
+extern int    BC_PREFIX;    // Ignore prefix of each read of this length
+extern int    COMPRESS;     // Homopolymer compress the input
 
 
   //  Sizes and numbers of items (k-mers, super-mers, reads, positions)
@@ -110,6 +111,7 @@ typedef void *Input_Partition;
 
   void Scan_All_Input(Input_Partition *part);
 
+  void Remove_Temp_Inputs();
   void Free_Input_Partition(Input_Partition *part);
 
   //  Stages

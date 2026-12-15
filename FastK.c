@@ -49,6 +49,7 @@ int    DO_TABLE;     // Zero or table cutoff
 int    DO_PROFILE;   // Do or not
 Kmer_Stream *PRO_TABLE;   //  Kmer stream of profile option (only if relative profile)
 char        *PRO_NAME;    //  Name of profile table
+int    OUTPUT_BEGUN; // This run has started to remove or write its final outputs
 int    BC_PREFIX;    // Ignore prefix of each sequence of this length
 char  *OUT_NAME;     // Prefix root for all output file names
 int    COMPRESS;     // Homopoloymer compress input
@@ -183,28 +184,37 @@ void Clean_Exit(int status)
 
   fprintf(stderr,"\n*** Error Exit %d ***\n",status);
 
+  Remove_Temp_Inputs();
+
   if (ROOT != NULL)
     { command = Malloc(3*strlen(ROOT) + 3*strlen(PATH) + strlen(SORT_PATH) + 500,"Command string");
       if (command == NULL)
         goto could_not;
 
-      sprintf(command,"rm -f %s/%s.hist %s/%s.ktab %s/%s.prof",PATH,ROOT,PATH,ROOT,PATH,ROOT);
-      if (system(command) != 0)
-        goto could_not;
-
-      sprintf(command,"rm -f %s/.%s.ktab.* %s/.%s.pidx.* %s/.%s.prof.*",
-                      PATH,ROOT,PATH,ROOT,PATH,ROOT);
-      system(command);
-      if (system(command) != 0)
-        goto could_not;
+      if (OUTPUT_BEGUN)    //  Remove only outputs this run produces, and only once it has begun
+        { if (PRO_TABLE == NULL)
+            { sprintf(command,"rm -f %s/%s.hist",PATH,ROOT);
+              if (system(command) != 0)
+                goto could_not;
+            }
+          if (DO_TABLE > 0)
+            { sprintf(command,"rm -f %s/%s.ktab %s/.%s.ktab.*",PATH,ROOT,PATH,ROOT);
+              if (system(command) != 0)
+                goto could_not;
+            }
+          if (DO_PROFILE > 0)
+            { sprintf(command,"rm -f %s/%s.prof %s/.%s.pidx.* %s/.%s.prof.*",
+                              PATH,ROOT,PATH,ROOT,PATH,ROOT);
+              if (system(command) != 0)
+                goto could_not;
+            }
+        }
 
       sprintf(command,"rm -f %s/%s.*.[TLP]*",SORT_PATH,ROOT);
-      system(command);
       if (system(command) != 0)
         goto could_not;
 
       sprintf(command,"Fastrm -f %s/%s.U*.ktab",SORT_PATH,ROOT);
-      system(command);
       if (system(command) != 0)
         goto could_not;
 
@@ -246,6 +256,7 @@ int main(int argc, char *argv[])
 #ifdef DEVELOPER
     DO_STAGE    = 0;
 #endif
+    OUTPUT_BEGUN = 0;
 
     j = 1;
     for (i = 1; i < argc; i++)
@@ -334,6 +345,10 @@ int main(int argc, char *argv[])
         if (DO_TABLE && VERBOSE)
           fprintf(stderr,"%s: Warning: -p:%s overides -t option\n",Prog_Name,PRO_NAME);
         DO_TABLE = 0;
+      }
+    if (KMER < 5)
+      { fprintf(stderr,"%s: K-mer must be at least 5\n",Prog_Name);
+        exit (1);
       }
 
     if (argc < 2)
@@ -425,6 +440,8 @@ int main(int argc, char *argv[])
                 "\n%s: Warming Sequences are on average smaller than 1.5x k-mer size!\n",
                 Prog_Name);
       }
+    if (gsize < 0)
+      gsize = 0;
     gsize = gsize*block->ratio*rsize;
     NPARTS = (gsize-1)/SORT_MEMORY + 1;
 
@@ -506,6 +523,7 @@ int main(int argc, char *argv[])
 #endif
 
     Free_Input_Partition(io);
+    IOPACK = NULL;
   }
 
 #ifdef DEVELOPER

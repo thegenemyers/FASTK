@@ -100,7 +100,7 @@ static void *merge_profile_thread(void *arg)
   int    nreads;
   char  *fname;
   int64  panel, nanel;
-  int    naval, wlast;
+  int    wlast;
   uint16 lcont, d;
   uint8 *db = (uint8 *)  &d;
   int    n;
@@ -179,7 +179,6 @@ static void *merge_profile_thread(void *arg)
 
   wlast = 1;
   lcont = 0;
-  naval = NPARTS;
   for (n = 0; n < NPARTS; n++)
     { IO_block *src;
       uint8    *sptr;
@@ -236,8 +235,7 @@ static void *merge_profile_thread(void *arg)
       //  If panels exhausted then part is exhausted (has no data)
 
       if (src->panel >= NPANELS)
-        { naval -= 1;
-          src->rid = 0x7fffffffffffffffll;
+        { src->rid = 0x7fffffffffffffffll;
           continue;
         }
 
@@ -263,7 +261,7 @@ static void *merge_profile_thread(void *arg)
   //  For each run of PAN_SIZE consecutive super-mer profiles do
 
   nidx += nbase;
-  for (panel = nbase; naval > 0; panel = nanel)
+  for (panel = nbase; panel < nidx; panel = nanel)
     { nanel  = panel + PAN_SIZE;
       if (nanel > nidx)
         nanel = nidx;
@@ -352,8 +350,7 @@ static void *merge_profile_thread(void *arg)
               //  If all panels exhausted then thread is exhausted
 
               if (src->panel >= NPANELS)
-                { naval -= 1;
-                  rid = 0x7fffffffffffffffll;
+                { rid = 0x7fffffffffffffffll;
                   break;
                 }
 
@@ -404,7 +401,7 @@ static void *merge_profile_thread(void *arg)
             ptr = chord[n].frag;
 
             if (len == 0)
-              { if (iridx+nbase != p)           //  read < KMER bp long
+              { if (iridx != p-nbase)           //  read < KMER bp long
                   { if (aptr >= atop)
                       { if (write(afile,abuf,BUFLEN_IBYTE) < 0)
                           { fprintf(stderr,"%s: Cannot write to %s.  Enough disk space?\n",
@@ -837,8 +834,8 @@ void Merge_Profiles(char *dpwd, char *dbrt)
   }
 
   BUFLEN_UINT8 = SORT_MEMORY/((NPARTS+1)*ITHREADS);
-  if (BUFLEN_UINT8 > 0x7fffffffll)
-    BUFLEN_UINT8 = 0x7ffffff8ll;
+  if (BUFLEN_UINT8 > 0x40000000)
+    BUFLEN_UINT8 = 0x40000000;
   if (BUFLEN_UINT8 < 2*MAX_SUPER)
     BUFLEN_UINT8 = 2*MAX_SUPER;
 
@@ -855,6 +852,7 @@ void Merge_Profiles(char *dpwd, char *dbrt)
 
   //  Remove previous profile result if any
 
+  OUTPUT_BEGUN = 1;
   sprintf(fname,"rm -f %s/%s.prof %s/.%s.pidx.* %s/.%s.prof.*",dpwd,dbrt,dpwd,dbrt,dpwd,dbrt);
   system(fname);
 

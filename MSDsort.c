@@ -334,7 +334,7 @@ static void msd_sort(uint8 *array, int64 nelem, int rsize, int ksize,
   beg = 0;
   for (x = 0; x < 256; x++)
     { sum += part[x];
-      if (sum >= thr)
+      if (sum >= thr && n < nthreads)
         { parms[n].end = x+1;
           parms[n].beg = beg;
           parms[n].off = off;

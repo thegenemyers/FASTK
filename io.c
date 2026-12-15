@@ -85,6 +85,7 @@ typedef struct
     int64      fsize;  //  Size of file in bytes
     int        ftype;  //  Type of file
     int        zipd;   //  Is file gzip'd
+    int        temp;   //  Is a temporary uncompressed copy of a .gz file (remove when done)
 
     int64      zsize;  //  Size of compression index for cram and dazz
     int64     *zoffs;  //  zoffs[i] = offset to compressed block i
@@ -128,6 +129,48 @@ static void do_nothing(Thread_Arg *parm)
  *
  ********************************************************************************************/
 
+  //  Decompress gzip file 'src' into open file descriptor 'out' (named 'oname' for messages).
+  //    Returns 0 on success, or 1 after printing an error.
+
+static int Gunzip_To(char *src, int out, char *oname)
+{ gzFile  gz;
+  const char *msg;
+  char   *buf;
+  int     n, errnum;
+  int64   w, x;
+
+  gz = gzopen(src,"r");
+  if (gz == NULL)
+    { fprintf(stderr,"\n%s: Cannot open %s for decompression\n",Prog_Name,src);
+      return (1);
+    }
+  buf = Malloc(IO_BLOCK,"Allocating decompression buffer");
+  if (buf == NULL)
+    { gzclose_r(gz);
+      return (1);
+    }
+  while ((n = gzread(gz,buf,IO_BLOCK)) > 0)
+    for (w = 0; w < n; w += x)
+      { x = write(out,buf+w,n-w);
+        if (x < 0)
+          { fprintf(stderr,"\n%s: Cannot write to %s.  Enough disk space?\n",Prog_Name,oname);
+            free(buf);
+            gzclose_r(gz);
+            return (1);
+          }
+      }
+  msg = gzerror(gz,&errnum);
+  if (n < 0 || errnum != Z_OK)
+    { fprintf(stderr,"\n%s: Error decompressing %s\n",Prog_Name,msg);
+      free(buf);
+      gzclose_r(gz);
+      return (1);
+    }
+  free(buf);
+  gzclose_r(gz);
+  return (0);
+}
+
   //  Open and get info about each input file
 
 static int64 *genes_cram_index(char *path, int64 fsize, int64 *zsize);
@@ -148,7 +191,7 @@ static void Fetch_File(char *arg, File_Object *input, int gz_ok)
   char  *pwd, *root, *path, *temp;
   int    fid, i;
   int64  fsize, zsize, *zoffs;
-  int    ftype, zipd;
+  int    ftype, zipd, istemp;
 
   pwd = PathTo(arg);
   for (i = 0; i < 17; i++)
@@ -170,6 +213,7 @@ static void Fetch_File(char *arg, File_Object *input, int gz_ok)
   else
     ftype = i;
   zipd = (i >= 9);
+  istemp = 0;
 
   path = Strdup(Catenate(pwd,"/",root,extend[i]),"Allocating full path name");
 
@@ -184,18 +228,31 @@ static void Fetch_File(char *arg, File_Object *input, int gz_ok)
           zsize = (fsize-1)/IO_BLOCK+1;
         }
       else
-        { if (VERBOSE)
+        { int tfd;
+
+          if (VERBOSE)
             fprintf(stderr,"  Gzipped file %s being temporarily uncompressed\n",arg);
-          temp = Strdup(Catenate(SORT_PATH,"/",root,extend[i]),"Allocating full path name");
-          temp[strlen(temp)-3] = '\0';
-          system(Catenate("gunzip -c ",path," >",temp));
-          free(path);
-          path = temp;
-          zipd  = 0;
-          if (stat(path,&stats) == -1)
-            { fprintf(stderr,"\n%s: Cannot get stats for %s\n",Prog_Name,path);
+
+          temp = Malloc(strlen(SORT_PATH)+strlen(root)+20,"Allocating temp file name");
+          if (temp == NULL)
+            Clean_Exit(1);
+          sprintf(temp,"%s/%s.FastK_XXXXXX",SORT_PATH,root);
+          tfd = mkstemp(temp);
+          if (tfd < 0)
+            { fprintf(stderr,"\n%s: Cannot create temporary file %s\n",Prog_Name,temp);
               Clean_Exit(1);
             }
+          if (Gunzip_To(path,tfd,temp) || fstat(tfd,&stats) == -1)
+            { close(tfd);
+              unlink(temp);
+              Clean_Exit(1);
+            }
+          close(tfd);
+
+          free(path);
+          path   = temp;
+          zipd   = 0;
+          istemp = 1;
           fsize = stats.st_size;
           zsize = (fsize-1)/IO_BLOCK+1;
         }
@@ -253,12 +310,13 @@ static void Fetch_File(char *arg, File_Object *input, int gz_ok)
   input->fsize = fsize;
   input->ftype = ftype;
   input->zipd  = zipd;
+  input->temp  = istemp;
   input->zsize = zsize;
   input->zoffs = zoffs;
 }
 
-static void Free_File(File_Object *input, int gz_ok)
-{ if (!gz_ok && input->zipd)
+static void Free_File(File_Object *input)
+{ if (input->temp)
     unlink(input->path);
   free(input->zoffs);
   free(input->path);
@@ -266,12 +324,22 @@ static void Free_File(File_Object *input, int gz_ok)
   free(input->pwd);
 }
 
+static File_Object *All_Fobj = NULL;
+static int          All_Nfob = 0;
+
 static void Free_Gunzips( File_Object *input, int n)
 { int i;
 
   for (i = 0; i < n; i++)
-    if (input[i].zipd)
-      unlink(input[i].path);
+    if (input[i].temp)
+      { unlink(input[i].path);
+        input[i].temp = 0;
+      }
+}
+
+void Remove_Temp_Inputs()
+{ if (All_Fobj != NULL)
+    Free_Gunzips(All_Fobj,All_Nfob);
 }
 
 
@@ -416,7 +484,9 @@ static void fast_nearest(Thread_Arg *data)
   int64 blk, off;
   int   slen;
   int   state;
-  int   nl_1, nl_2, pl_1, alive;
+  int   bol, nlin;
+  int   hchr[2];
+  int64 hpos[2];
   int   b, c;
 
 #ifdef DEBUG_FIND
@@ -432,8 +502,8 @@ static void fast_nearest(Thread_Arg *data)
     state = UK;
   else
     state = FK;
-  nl_1 = pl_1 = nl_2 = 1;
-  alive = 0;
+  bol  = 0;
+  nlin = 0;
 
 #ifdef DEBUG_FIND
   fprintf(stderr,"\nFrom block %lld / offset %lld\n",blk,off);
@@ -451,24 +521,30 @@ static void fast_nearest(Thread_Arg *data)
 
       for (b = off; b < slen; b++)
         { c = buf[b];
+          if (c == '\r')
+            continue;
 #ifdef DEBUG_AUTO
           fprintf(stderr,"  %.5s: %c\n",Name[state],c);
 #endif
           switch (state)
 
           { case UK:
-              if (c == '@' && alive)
-                { data->beg.fpos = blk*IO_BLOCK + b;
-                  data->beg.boff = 0;
-                  return;
+              if (bol)
+                { if (nlin >= 2 && hchr[0] == '@' && c == '+')
+                    { data->beg.fpos = hpos[0];
+                      data->beg.boff = 0;
+                      return;
+                    }
+                  hchr[0] = hchr[1];
+                  hpos[0] = hpos[1];
+                  hchr[1] = c;
+                  hpos[1] = blk*IO_BLOCK + b;
+                  if (nlin < 2)
+                    nlin += 1;
+                  bol = 0;
                 }
-              alive = (c == '\n' && ! (nl_2 || pl_1));
-              nl_2 = nl_1;
-              nl_1 = (c == '\n');
-              pl_1 = (c == '+');
-#ifdef DEBUG_AUTO
-              fprintf(stderr,"    n2=%d n1=%d p1=%d a=%d\n",nl_2,nl_1,pl_1,alive);
-#endif
+              if (c == '\n')
+                bol = 1;
               break;
 
             case FK:
@@ -677,6 +753,8 @@ static void *fast_output_thread(void *arg)
 
           for (b = off; b < slen; b++)
             { c = buf[b];
+              if (c == '\r')
+                continue;
 #ifdef DEBUG_AUTO
               fprintf(stderr,"  %.5s: %c\n",Name2[state],c);
 #endif
@@ -691,7 +769,7 @@ static void *fast_output_thread(void *arg)
                     { if (fastq)
                         state = QSEQ;
                       else
-                        state = ASEQ;
+                        state = AEOL;
                     }
                   break;
                   
@@ -735,7 +813,7 @@ static void *fast_output_thread(void *arg)
           blk += 1;
           off = 0;
         }
-      if (state == AEOL)
+      if (state == AEOL || state == ASEQ || state == QSEQ || (state == HSKP && !fastq))
         END_SEQ(0)
 
       if (inp->zipd)
@@ -746,7 +824,10 @@ static void *fast_output_thread(void *arg)
 
   dset->totlen = dset->boff[dset->nreads] - dset->nreads;
   if (action == SAMPLE)
-    { dset->ratio = ((1.*parm->work) / totread) * ratio;
+    { if (totread > 0)
+        dset->ratio = ((1.*parm->work) / totread) * ratio;
+      else
+        dset->ratio = 1.;
       return (NULL);
     }
   else if (dset->nreads > 0)
@@ -1636,7 +1717,10 @@ static void *bam_output_thread(void *arg)
     }
 
   if (action == SAMPLE)
-    { dset->ratio = (1.*parm->work) / totread;
+    { if (totread > 0)
+        dset->ratio = (1.*parm->work) / totread;
+      else
+        dset->ratio = 1.;
       return (NULL);
     }
 
@@ -1918,7 +2002,10 @@ static void *cram_output_thread(void *arg)
 
   dset->totlen = dset->boff[dset->nreads] - dset->nreads;
   if (action == SAMPLE)
-    { dset->ratio = (1.*parm->work) / totread;
+    { if (totread > 0)
+        dset->ratio = (1.*parm->work) / totread;
+      else
+        dset->ratio = 1.;
       return (NULL);
     }
   else if (dset->nreads > 0)
@@ -2255,7 +2342,10 @@ static void *dazz_output_thread(void *arg)
 
   dset->totlen = dset->boff[dset->nreads] - dset->nreads;
   if (action == SAMPLE)
-    { dset->ratio = (1.*parm->work) / totread;
+    { if (totread > 0)
+        dset->ratio = (1.*parm->work) / totread;
+      else
+        dset->ratio = 1.;
       return (NULL);
     }
   else if (dset->nreads > 0)
@@ -2295,6 +2385,8 @@ Input_Partition *Partition_Input(int argc, char *argv[])
   fobj = (File_Object *) Malloc (sizeof(File_Object)*nfiles,"Allocating file records"); 
   if (parm == NULL || fobj == NULL)
     Clean_Exit(1);
+  All_Fobj = fobj;
+  All_Nfob = 0;
 
   //  Find partition points dividing data in all files into NTHREADS roughly equal parts
   //    and then in parallel threads produce the output for each part.
@@ -2320,12 +2412,12 @@ Input_Partition *Partition_Input(int argc, char *argv[])
     work = 0;
     for (f = 0; f < nfiles; f++)
       { Fetch_File(argv[f+1],fobj+f,gz_ok);
+        All_Nfob += 1;
 
         if (f > 0)
           { if (fobj[f].ftype != ftype)
               { fprintf(stderr,"\n%s: All files must be of the same type\n",Prog_Name);
-                if (gz_ok)
-                  Free_Gunzips(fobj,f);
+                Free_Gunzips(fobj,f+1);
                 Clean_Exit(1);
               }
           }
@@ -2371,7 +2463,7 @@ Input_Partition *Partition_Input(int argc, char *argv[])
     //  If gzip'd files then divide whole files
 
     if (file_split)
-      { if (nfiles <= 1.5*NTHREADS)
+      { if (nfiles <= NTHREADS)
           ITHREADS = nfiles;
         else
           ITHREADS = NTHREADS;
@@ -2388,8 +2480,7 @@ Input_Partition *Partition_Input(int argc, char *argv[])
         if (need_buf)
           { bf = Malloc(ITHREADS*IO_BLOCK,"Allocating IO_Buffer\n");
             if (bf == NULL)
-              { if (gz_ok)
-                  Free_Gunzips(fobj,nfiles);
+              { Free_Gunzips(fobj,nfiles);
                 Clean_Exit(1);
               }
           }
@@ -2434,8 +2525,7 @@ Input_Partition *Partition_Input(int argc, char *argv[])
     if (need_buf)
       { bf = Malloc(ITHREADS*IO_BLOCK,"Allocating IO_Buffer\n");
         if (bf == NULL)
-          { if (gz_ok)
-              Free_Gunzips(fobj,nfiles);
+          { Free_Gunzips(fobj,nfiles);
             Clean_Exit(1);
           }
       }
@@ -2525,8 +2615,7 @@ Input_Partition *Partition_Input(int argc, char *argv[])
       { if (need_buf)
           { bf = Realloc(bf,t*IO_BLOCK,"Allocating IO_Buffer\n");
             if (bf == NULL)
-              { if (gz_ok)
-                  Free_Gunzips(fobj,nfiles);
+              { Free_Gunzips(fobj,nfiles);
                 Clean_Exit(1);
               }
             for (i = 0; i < t; i++)
@@ -2702,18 +2791,16 @@ void Scan_All_Input(Input_Partition *parts)
 
 void Free_Input_Partition(Input_Partition *parts)
 { Thread_Arg *parm = (Thread_Arg *) parts;
-  int nfiles, gz_ok;
   int i, f;
-
-  nfiles = parm[ITHREADS-1].eidx + 1;
-  gz_ok = (nfiles >= 3 || nfiles >= NTHREADS/2);
 
   if (parm[0].decomp != NULL)
     for (i = 0; i < ITHREADS; i++)
       libdeflate_free_decompressor(parm[i].decomp);
   free(parm[0].buf);
   for (f = 0; f <= parm[ITHREADS-1].eidx; f++)
-    Free_File(parm[0].fobj+f,gz_ok);
+    Free_File(parm[0].fobj+f);
+  All_Fobj = NULL;
+  All_Nfob = 0;
   free(parm[0].fobj);
   free(parm);
 }
