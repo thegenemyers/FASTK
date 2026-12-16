@@ -93,7 +93,8 @@ static char *Error_Messages[] =
     "Largest argument possible is H/h",			// 8
     "Modeless operator not in # argument",		// 9
     "Invalid modulator",	               		// 10
-    "Expecting a , or }"				// 11
+    "Expecting a , or }",				// 11
+    "Expecting a number or -"				// 12
   };
 
 static Node *node(int op, int mode, Node *lft, Node *rgt)
@@ -253,8 +254,11 @@ static Node *filter()
       len = 0;
       while (1)
         { if (*Scan != '-')
-            { if (isdigit(*Scan))
-                get_number();
+            { if ( ! isdigit(*Scan))
+                { free_tree(v);
+                  ERROR(12)
+                }
+              get_number();
               if (*Scan == Close)
                 { len += 2;
                   break;
@@ -609,7 +613,7 @@ static int *compile_expression(Node *t, int ntabs)
 { int *table;
   int  i;
 
-  if (t->op == OP_NUM)
+  if (t->op == OP_NUM && t->mode)
     { for (i = (1 << ntabs)-1; i >= 0; i--)
         eval_logic(t,i);
       return ((int *) (t->rgt));
