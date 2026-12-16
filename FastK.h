@@ -96,6 +96,7 @@ typedef struct
     int         rem;      //  Length of remainder of current sequence to process
     char       *next;     //  Remainder of current input sequence (overlaps by KMER-1) with last
                           //     sequence in this block buffer now.
+    int         cont;     //  First read of block continue the last read of the previous block
   } DATA_BLOCK;
 
 typedef void *Input_Partition;

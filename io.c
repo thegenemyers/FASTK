@@ -373,8 +373,6 @@ static int Add_Data_Block(DATA_BLOCK *dset, int len, char *seq)
     { len = dset->rem;
       seq = dset->next;
     }
-  else if (COMPRESS)
-    len = homo_compress(seq,len);
 
   if (n >= dset->maxrds)
     return (1);
@@ -434,7 +432,8 @@ static void Print_Block(DATA_BLOCK *dset, int tid)
 #endif
 
 static void Reset_Data_Block(DATA_BLOCK *dset, int roll)
-{ if (roll)
+{ dset->cont = (roll || dset->rem > 0);
+  if (roll)
     { memcpy(dset->bases,dset->bases+(dset->boff[dset->nreads]-KMER),KMER-1);
       dset->totlen = KMER-1;
     }
@@ -1477,15 +1476,22 @@ static int bam_record_scan(BAM_FILE *sf, samRecord *theR)
   //  Scan next bam entry and load PacBio info in record 'theR'
 
 static char  IUPAC_2_DNA[256] =
-  { 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',   'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
-    'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',   'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
-    'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',   'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
-    'a', 'c', 'g', 't', 'a', 'a', 'a', 'a',   'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
-
-    'a', 'a', 'c', 'c', 'a', 'a', 'a', 'g',   'a', 'a', 'a', 'g', 'a', 'a', 'a', 'a',
-    'a', 'a', 'a', 'c', 't', 'a', 'a', 'a',   'a', 'c', 'a', 'a', 'a', 'a', 'a', 'a',
-    'a', 'a', 'c', 'c', 'a', 'a', 'a', 'g',   'a', 'a', 'a', 'g', 'a', 'a', 'a', 'a',
-    'a', 'a', 'a', 'c', 't', 'a', 'a', 'a',   'a', 'c', 'a', 'a', 'a', 'a', 'a', 'a',
+  { 'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'a', 'n', 'c', 'n', 'n', 'n', 'g',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 't', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'a', 'n', 'c', 'n', 'n', 'n', 'g',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 't', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
+    'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',   'n', 'n', 'n', 'n', 'n', 'n', 'n', 'n',
   };
 
 #define CHECK(cond, msg)                                \
@@ -1518,7 +1524,7 @@ static int sam_record_scan(BAM_FILE *sf, samRecord *theR)
 
     NEXT_ITEM(q,p)
     qlen = p-q;
-    CHECK( qlen <= 1, "Empty header name")
+    CHECK( qlen <= 0, "Empty header name")
     CHECK( qlen > 255, "Header is too long")
 
     theR->header = q;
@@ -1534,7 +1540,12 @@ static int sam_record_scan(BAM_FILE *sf, samRecord *theR)
 
     NEXT_ITEM(q,p)
     qlen = p-q;
-    CHECK (*q == '*', "No sequence for read?");
+    if ((flags & 0x900) != 0)
+      { theR->len = 0;
+        return (0);
+      }
+    if (qlen == 1 && *q == '*')
+      qlen = 0;
 
     if (qlen > theR->lmax)
       { theR->lmax = 1.2*qlen + 1000;
@@ -1544,13 +1555,11 @@ static int sam_record_scan(BAM_FILE *sf, samRecord *theR)
         theR->qvs  = theR->seq + theR->lmax;
       }
 
-    if ((flags & 0x900) != 0)
-      { theR->len = 0;
+    if (qlen <= 0)
+      { fprintf(stderr,"%s: WARNING: no sequence for subread !?\n",Prog_Name);
+        theR->len = 0;
         return (0);
       }
-
-    if (qlen <= 0)
-      fprintf(stderr,"%s: WARNING: no sequence for subread !?\n",Prog_Name);
 
     theR->len = qlen;
     seq = theR->seq;
@@ -1559,7 +1568,8 @@ static int sam_record_scan(BAM_FILE *sf, samRecord *theR)
 
     q = ++p;
     p = index(p,'\t');
-    CHECK( p == NULL, "No auxilliary tags in SAM record, file corrupted?")
+    if (p == NULL)
+      p = q + strcspn(q,"\r\n");
 
     if (*q == '*')
       return (0);
@@ -1675,6 +1685,8 @@ static void *bam_output_thread(void *arg)
 
           if (theR->len <= 0)
             continue;
+          if (COMPRESS)
+            theR->len = homo_compress(theR->seq,theR->len);
 
 #ifdef DEBUG_BAM_RECORD
           fprintf(stderr,"S = '%s'\n",theR->seq);
@@ -1836,7 +1848,8 @@ static int64 scan_container(cram_fd *fd)
   itf8_decode(fd,&nslice);                      //  # of slices
   for (i = 0; i < nslice; i++)                  //  landmarks
     scan_itf8(fp);
-  hread(fp,&nslice,4);                          //  crc code
+  if (CRAM_MAJOR_VERS(fd->version) >= 3)
+    hread(fp,&nslice,4);                        //  crc code
   hseek(fp,len,SEEK_CUR);                       //  skip contents of container
   return (htell(fp));
 }
@@ -1856,8 +1869,8 @@ static int64 *genes_cram_index(char *path, int64 fsize, int64 *zsize)
         { zoff = Malloc(sizeof(int64)*i,"Allocating cram index"); 
           if (zoff == NULL)
             Clean_Exit(1);
-          for (j = 0; j < i; i++)
-            zoff[j] = cash[i];
+          for (j = 0; j < i; j++)
+            zoff[j] = cash[j];
           *zsize = i-1;
           return (zoff);
         }
@@ -1961,10 +1974,18 @@ static void *cram_output_thread(void *arg)
 
           rec = cram_get_seq(fid);
           if (rec == NULL)
-            break;
+            { if (fid->eof == 0)
+                { fprintf(stderr,"\n%s: Could not decode CRAM file %s\n",Prog_Name,inp->path);
+                  Clean_Exit(1);
+                }
+              break;
+            }
 
           if (htell(fid->fp) > epos)
             break;
+
+          if ((rec->flags & 0x900) != 0)
+            continue;
 
           seq = (char *) (rec->s->seqs_blk->data+rec->seq);
           if (COMPRESS)
@@ -2706,8 +2727,8 @@ DATA_BLOCK *Get_First_Block(Input_Partition *parts, int64 numbp)
   cust.eidx   = parm[ITHREADS-1].eidx;
   cust.end    = parm[ITHREADS-1].end;
 
-  Reset_Data_Block(&cust.block,0);
   cust.block.rem = 0;
+  Reset_Data_Block(&cust.block,0);
   cust.output_thread(&cust);
 
 #ifdef DEBUG_TRAIN
@@ -2763,8 +2784,8 @@ void Scan_All_Input(Input_Partition *parts)
       parm[i].block.boff   = boff  + (DT_READS+1)*i;
       parm[i].block.maxbps = DT_BLOCK;
       parm[i].block.maxrds = DT_READS;
-      Reset_Data_Block(&parm[i].block,0);
       parm[i].block.rem    = 0;
+      Reset_Data_Block(&parm[i].block,0);
     }
 
 #if defined(DEBUG_IO) || defined(DEBUG_OUT)

@@ -151,7 +151,8 @@ static void *padded_minimizer_thread(void *arg)
     { s = t;
       t = bases + boff[i];
 
-      s += BC_PREFIX;
+      if (i > 0 || ! block->cont)
+        s += BC_PREFIX;
       q = (t-s) - 1;
 
       if (q < KMER)
@@ -1072,7 +1073,8 @@ void Distribute_Block(DATA_BLOCK *block, int tid)
     { s = t;
       t = bases + boff[i];
 
-      s += BC_PREFIX;
+      if (i > 0 || ! block->cont)
+        s += BC_PREFIX;
       q = (t-s)-1;
       r = s-KM1;
 
