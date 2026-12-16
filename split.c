@@ -1657,8 +1657,10 @@ void Split_Kmers(Input_Partition *io, char *root)
     KMAX_BYTES = 0;
     for (val = KMAX-1; val > 0; val >>= 8)
       KMAX_BYTES += 1;
-    if (KMAX_BYTES < 2)  //  CMER_BYTES = KMAX_BYTES+1 must be 3 or more
-      KMAX_BYTES = 2;
+    if (KMAX_BYTES < 3)               //  CMER_WORD = KMAX_BYTES+1 must be 4 or more and
+      KMAX_BYTES = 3;                 //    PLEN_BYTES+2 or more so that profiles compressed
+    if (KMAX_BYTES < PLEN_BYTES+1)    //    in place never overwrite counts not yet read
+      KMAX_BYTES = PLEN_BYTES+1;
 
     if (DO_PROFILE)
       for (t = 0; t < ITHREADS; t++)

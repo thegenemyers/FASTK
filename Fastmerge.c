@@ -300,9 +300,8 @@ static void *table_thread(void *args)
       equb[c] = EQ_NONE;
     }
 
-  if (ntabs > 3)
-    for (x = ntabs/2; x >= 1; x--)
-      reheap(x,heap,equb,ntabs,ent);
+  for (x = ntabs/2; x >= 1; x--)
+    reheap(x,heap,equb,ntabs,ent);
 
   //  While the input tables are not exhausted, get the next =-group and process ...
 
@@ -318,7 +317,7 @@ static void *table_thread(void *args)
 
       //  be careful to handle overflow counts correctly
 
-      if (icnt > 0x7fff)
+      if (icnt >= 0x7fff)
         { scnt = 0x7fff;
           hist[0x7fff] += 1;
           for (x = 0; x <= gtop; x++)
@@ -416,6 +415,25 @@ static void *table_thread(void *args)
       fwrite(&kmer,sizeof(int),1,out);
       fwrite(&nels,sizeof(int64),1,out);
       fclose(out);
+
+       //  if the pivot range ran out before all parts were started, make the rest empty
+
+       nels = 0;
+       while (npr < NPARTS)
+         { npr += 1;
+           sprintf(nbuf,"%s/.%s.ktab.%d",OPATH,OROOT,tid*NPARTS+npr);
+           out = fopen(nbuf,"w");
+           if (out == NULL)
+             { fprintf(stderr,"%s: Cannot open %s for writing\n",Prog_Name,nbuf);
+               TABLE_ERROR = 1;
+               return (NULL);
+             }
+           if (fwrite(&kmer,sizeof(int),1,out) < 1)
+             goto io_error;
+           if (fwrite(&nels,sizeof(int64),1,out) < 1)
+             goto io_error;
+           fclose(out);
+         }
     }
 
   //  clean up and return histogram
@@ -804,7 +822,7 @@ int main(int argc, char *argv[])
                 }
 #endif
                 ent = Current_Entry(ktab,NULL);
-                for (i = ibyte; i < ktab->kbyte; i++)
+                for (i = (p == 0 ? 0 : ibyte); i < ktab->kbyte; i++)
                   ent[i] = 0;
                 GoTo_Kmer_Entry(ktab,ent);
                 pivot[t] = ent;

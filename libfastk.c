@@ -335,13 +335,16 @@ static int *inverse_index(int ixlen, int64 nels, int64 *index, int *pshift)
   inver = (int *) Malloc(sizeof(int)*(inlen+1),"Allocating inverse prefix array");
 
   i = k = 0;
-  for (j = 0; j < inlen; j++)
+  for (j = 0; j <= inlen; j++)
     { i = (j << shift); 
+      if (i >= nels)
+        { inver[j] = ixlen-1;
+          break;
+        }
       while (index[k] <= i)
         k += 1;
       inver[j] = k;
     }
-  inver[inlen] = ixlen-1;
 
   *pshift = shift;
   return (inver);
@@ -829,6 +832,7 @@ static void More_Kmer_Stream(_Kmer_Stream *S)
       S->part += 1;
       if (S->part > S->nthr)
         { S->csuf = NULL;
+          S->copn = -1;
           return;
         }
       sprintf(S->name+S->nlen,"%d",S->part);
@@ -1062,9 +1066,14 @@ int Open_Kmer_Cache(Kmer_Stream *_S, int64 bidx, int64 eidx, int bpre, int epre,
   int64 beg, end;
   char *name, *r;
 
-  memmove(S->index,S->index+bpre,((epre-bpre)+1)*sizeof(int64));
+  if (epre < S->ixlen)
+    memmove(S->index,S->index+bpre,((epre-bpre)+1)*sizeof(int64));
+  else                                //  index[ixlen] does not exist: its value would be nels
+    memmove(S->index,S->index+bpre,(epre-bpre)*sizeof(int64));
   S->index = Realloc(S->index,((epre-bpre)+1)*sizeof(int64),"Reallocating prefix index");
   S->index -= bpre;
+  if (epre >= S->ixlen)
+    S->index[epre] = S->nels;
 
   if (S->part <= S->nthr)
     close(S->copn);
@@ -1083,7 +1092,7 @@ int Open_Kmer_Cache(Kmer_Stream *_S, int64 bidx, int64 eidx, int bpre, int epre,
     return (1);
 
   p = 0;
-  while (bidx >= S->neps[p])
+  while (p < S->nthr && bidx >= S->neps[p])
     p += 1;
 
   beps = bidx;
@@ -1129,7 +1138,8 @@ int Open_Kmer_Cache(Kmer_Stream *_S, int64 bidx, int64 eidx, int bpre, int epre,
 
   lseek(g,0,SEEK_SET);
   S->copn = g;
-  S->part = 0;
+  S->part = 1;
+  S->nthr = 1;
   S->cidx = bidx;
   S->cpre = bpre;
   S->nels = eidx;
@@ -1157,6 +1167,7 @@ Kmer_Stream *Clone_Kmer_Cache(Kmer_Stream *O, int64 fidx, int64 bidx, int bpre)
   lseek(copn,(bidx-fidx)*S->pbyte,SEEK_SET);
 
   S->copn  = copn;
+  S->part  = 1;
   S->cidx  = bidx;
   S->cpre  = bpre;
 
@@ -1220,7 +1231,10 @@ inline void Next_Kmer_Entry(Kmer_Stream *_S)
   S->cidx += 1;
   if (S->csuf >= S->ctop)
     { if (S->cidx >= S->nels)
-        { S->csuf = NULL;
+        { if (S->part <= S->nthr)
+            close(S->copn);
+          S->copn = -1;
+          S->csuf = NULL;
           S->cpre = S->ixlen;
           S->part = S->nthr+1;
           return;
@@ -1337,7 +1351,10 @@ inline void GoTo_Kmer_Index(Kmer_Stream *_S, int64 i)
   S->cidx = i;
 
   if (i >= S->nels)
-    { S->csuf = NULL;
+    { if (S->part <= S->nthr)
+        close(S->copn);
+      S->copn = -1;
+      S->csuf = NULL;
       S->cpre = S->ixlen;
       S->part = S->nthr+1;
       return;
@@ -1404,6 +1421,7 @@ int GoTo_Kmer_Entry(Kmer_Stream *_S, uint8 *entry)
   if (l >= S->nels)
     { if (S->part <= S->nthr)
         close(S->copn);
+      S->copn = -1;
       S->csuf = NULL;
       S->cidx = S->nels;
       S->cpre = S->ixlen;
@@ -1450,6 +1468,7 @@ int GoTo_Kmer_Entry(Kmer_Stream *_S, uint8 *entry)
 
   if (l >= S->nels)
     { close(S->copn);
+      S->copn = -1;
       S->csuf = NULL;
       S->cidx = S->nels;
       S->cpre = S->ixlen;
